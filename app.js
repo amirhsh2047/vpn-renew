@@ -36457,6 +36457,72 @@ var require_update = __commonJS({
   }
 });
 
+// pay.js
+var require_pay = __commonJS({
+  "pay.js"(exports2, module2) {
+    "use strict";
+    var DIGITS = { "\u06F0": 0, "\u06F1": 1, "\u06F2": 2, "\u06F3": 3, "\u06F4": 4, "\u06F5": 5, "\u06F6": 6, "\u06F7": 7, "\u06F8": 8, "\u06F9": 9, "\u0660": 0, "\u0661": 1, "\u0662": 2, "\u0663": 3, "\u0664": 4, "\u0665": 5, "\u0666": 6, "\u0667": 7, "\u0668": 8, "\u0669": 9 };
+    var latin = (s) => String(s || "").replace(/[۰-۹٠-٩]/g, (d) => DIGITS[d]);
+    function validCard(number) {
+      if (!/^\d{16}$/.test(number)) return false;
+      let sum = 0;
+      for (let i = 0; i < 16; i++) {
+        let d = Number(number[i]) * (i % 2 ? 1 : 2);
+        if (d > 9) d -= 9;
+        sum += d;
+      }
+      return sum % 10 === 0;
+    }
+    function saysYes(text) {
+      const t = String(text || "").replace(/ي/g, "\u06CC").replace(/[\u200c.!،,؟?]/g, " ").trim();
+      if (!t || /(^|\s)(نه|خیر|نمی\s*\S*|نمیخوام|نمیخام|نکن|فعلا|بعدا|no)(\s|$)/i.test(t)) return false;
+      return /(^|\s)(بله|بلی|آره|اره|آری|اوکی|اوک|باشه|باش|حتما|yes|ok|okay|تمدید کن\S*|بزن\S*|میخوام|میخام|می خوام)(\s|$)/i.test(t) || /^\s*(👍|✅)/u.test(t);
+    }
+    var hasCard = (text) => /\d{16}/.test(latin(text).replace(/[\s-]/g, ""));
+    async function findReplies({ client, isCustomer, label, myId, names, progress, days = 7 }) {
+      const found = [];
+      const since = Date.now() / 1e3 - days * 86400;
+      let n = 0;
+      for await (const dialog of client.iterDialogs({})) {
+        const chat = dialog.entity;
+        if (!isCustomer(chat, myId)) continue;
+        if (dialog.date && dialog.date < since) continue;
+        progress(`\u0628\u0631\u0631\u0633\u06CC \u062C\u0648\u0627\u0628\u200C\u0647\u0627: ${++n} \u0686\u062A`);
+        const answers = [];
+        let reminder = null;
+        let paid = false;
+        for await (const msg of client.iterMessages(chat, { limit: 20 })) {
+          if (msg.date < since) break;
+          if (!msg.out) {
+            answers.push(msg);
+            continue;
+          }
+          if (hasCard(msg.message)) paid = true;
+          if (msg.replyTo && /تمدید/.test(msg.message || "")) {
+            reminder = msg;
+            break;
+          }
+        }
+        if (!reminder || !answers.length || paid) continue;
+        const yes = answers.find((a) => saysYes(a.message));
+        const answer = yes || answers[answers.length - 1];
+        const username = names.find((u) => new RegExp(`(?<![A-Za-z0-9_])${u.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_])`, "i").test(reminder.message)) || "";
+        found.push({
+          chat,
+          replyId: answer.id,
+          name: label(chat),
+          username,
+          yes: !!yes,
+          date: answer.date,
+          text: (answer.message || "(\u0639\u06A9\u0633 \u06CC\u0627 \u0641\u0627\u06CC\u0644)").slice(0, 100)
+        });
+      }
+      return found;
+    }
+    module2.exports = { latin, validCard, saysYes, hasCard, findReplies };
+  }
+});
+
 // app.js
 var require_app = __commonJS({
   "app.js"(exports2, module2) {
@@ -36465,6 +36531,8 @@ var require_app = __commonJS({
     var fs2 = require("fs");
     var path2 = require("path");
     var updater = require_update();
+    var pay = require_pay();
+    var { Api } = require_telegram();
     var { CustomFile } = require_uploads();
     var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
     var esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -36508,7 +36576,8 @@ var require_app = __commonJS({
       onExit,
       version = 1,
       get = updater.download,
-      onRestart
+      onRestart,
+      defaultRepo = ""
     }) {
       fs2.mkdirSync(dataDir2, { recursive: true });
       const file = (n) => path2.join(dataDir2, n);
@@ -36526,6 +36595,7 @@ var require_app = __commonJS({
       let waiting = null;
       let searched = [];
       let entities = /* @__PURE__ */ new Map();
+      let answers = [];
       const DAY = 864e5;
       let history = load("history.json", null);
       if (!history) {
@@ -36555,8 +36625,11 @@ var require_app = __commonJS({
         notFound: [],
         skipped: [],
         report: [],
+        cards: load("cards.json", []),
+        replies: [],
+        payReport: [],
         version,
-        repo: load("update.json", {}).repo || "",
+        repo: load("update.json", {}).repo || defaultRepo,
         update: null,
         updateNote: "",
         chats: [],
@@ -36645,6 +36718,7 @@ var require_app = __commonJS({
           name: m.name,
           date: m.date,
           snippet: m.snippet,
+          recent: m.recent || null,
           multiple: matches.filter((x) => x.username === m.username).length > 1
         }));
         state.notFound = usernames.filter((u) => !skippedNames.has(u) && !matches.some((m) => m.username === u));
@@ -36671,7 +36745,16 @@ var require_app = __commonJS({
           }
           await sleep(1e3);
         }
+        await markRecent();
         publish(usernames);
+      }
+      async function markRecent() {
+        for (const m of matches) {
+          state.progress = `\u0628\u0631\u0631\u0633\u06CC \u067E\u06CC\u0627\u0645\u200C\u0647\u0627\u06CC \u0627\u062E\u06CC\u0631: ${m.username}`;
+          for await (const last of client.iterMessages(m.chat, { limit: 1 })) {
+            m.recent = Date.now() / 1e3 - last.date < 3 * 86400 ? { date: last.date, mine: !!last.out, text: (last.message || "(\u0639\u06A9\u0633 \u06CC\u0627 \u0641\u0627\u06CC\u0644)").slice(0, 60) } : null;
+          }
+        }
       }
       async function deepSearch() {
         const missing = state.notFound.slice();
@@ -36686,7 +36769,60 @@ var require_app = __commonJS({
             for (const u of missing) if (contains(msg.message, u)) await collect(u, chat, msg);
           }
         }
+        await markRecent();
         publish(all);
+      }
+      async function loadReplies() {
+        state.replies = [];
+        state.payReport = [];
+        answers = await pay.findReplies({
+          client,
+          isCustomer,
+          label,
+          myId,
+          names: Object.keys(history),
+          progress: (t) => {
+            state.progress = t;
+          }
+        });
+        state.replies = answers.map((a, id) => ({ id, name: a.name, username: a.username, yes: a.yes, date: a.date, text: a.text }));
+        if (!answers.length) state.payReport = ["\u062C\u0648\u0627\u0628 \u062A\u0627\u0632\u0647\u200C\u0627\u06CC \u0628\u0647 \u067E\u06CC\u0627\u0645 \u062A\u0645\u062F\u06CC\u062F \u067E\u06CC\u062F\u0627 \u0646\u0634\u062F (\u06F7 \u0631\u0648\u0632 \u0627\u062E\u06CC\u0631)."];
+      }
+      async function sendPayments(rows, message, card, when) {
+        state.payReport = [];
+        for (let i = 0; i < rows.length; i++) {
+          const { a, amount } = rows[i];
+          if (a.done) {
+            state.payReport.push(`${a.name}: \u0642\u0628\u0644\u0627 \u0641\u0631\u0633\u062A\u0627\u062F\u0647 \u0634\u062F\u0647`);
+            continue;
+          }
+          state.progress = `\u0627\u0631\u0633\u0627\u0644 ${i + 1} \u0627\u0632 ${rows.length}: ${a.name}`;
+          const number = card.number;
+          const text = message.split("{username}").join(a.username).split("{amount}").join(amount.toLocaleString("fa-IR")).split("{holder}").join(card.holder).split("{card}").join(number);
+          const at = text.indexOf(number);
+          try {
+            await client.sendMessage(a.chat, {
+              message: text,
+              replyTo: a.replyId,
+              parseMode: false,
+              formattingEntities: at < 0 ? void 0 : [new Api.MessageEntityCode({ offset: at, length: number.length })],
+              schedule: when ? when + i * 20 : void 0
+            });
+            a.done = true;
+            state.payReport.push(`${a.name}: ${when ? "\u0632\u0645\u0627\u0646\u200C\u0628\u0646\u062F\u06CC \u0634\u062F \u{1F552}" : "\u0627\u0631\u0633\u0627\u0644 \u0634\u062F \u2705"}`);
+          } catch (e) {
+            if (e.errorMessage === "PEER_FLOOD") {
+              state.payReport.push("\u062A\u0644\u06AF\u0631\u0627\u0645 \u0627\u06A9\u0627\u0646\u062A \u0631\u0627 \u0645\u062D\u062F\u0648\u062F \u06A9\u0631\u062F. \u0645\u062A\u0648\u0642\u0641 \u0634\u062F.");
+              break;
+            }
+            if (e.seconds) {
+              state.payReport.push(faError(e) + " \u0645\u062A\u0648\u0642\u0641 \u0634\u062F.");
+              break;
+            }
+            state.payReport.push(`${a.name}: \u0646\u0627\u0645\u0648\u0641\u0642 (${faError(e)})`);
+          }
+          if (i < rows.length - 1) await sleep(delay());
+        }
       }
       function scheduleTime(value) {
         if (!value) return 0;
@@ -36851,6 +36987,44 @@ var require_app = __commonJS({
           for (const k of ["brand", "contact", "prices", "offer", "offerDate"]) if (typeof b[k] === "string") shop[k] = b[k].slice(0, 2e3);
           state.form.shop = shop;
           save("form.json", state.form);
+        },
+        replies() {
+          if (!state.busy && state.step === "ready") job(loadReplies);
+        },
+        addCard(b) {
+          const number = pay.latin(b.number).replace(/[\s-]/g, "");
+          const holder = String(b.holder || "").trim().slice(0, 60);
+          if (!pay.validCard(number) || !holder) {
+            state.error = "\u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A \u06F1\u06F6 \u0631\u0642\u0645\u06CC \u062F\u0631\u0633\u062A \u0648 \u0646\u0627\u0645 \u0635\u0627\u062D\u0628 \u06A9\u0627\u0631\u062A \u0631\u0627 \u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F.";
+            return;
+          }
+          state.error = "";
+          state.cards = [...state.cards.filter((c) => c.number !== number), { number, holder }];
+          save("cards.json", state.cards);
+        },
+        delCard(b) {
+          state.cards = state.cards.filter((c) => c.number !== String(b.number));
+          save("cards.json", state.cards);
+        },
+        pay(b) {
+          if (state.busy || state.step !== "ready") return;
+          const card = state.cards.find((c) => c.number === String(b.card));
+          const message = String(b.message || "").trim();
+          const rows = (b.rows || []).map((r) => ({ a: answers[r.id], amount: Number(pay.latin(r.amount).replace(/[^0-9]/g, "")) })).filter((r) => r.a);
+          if (!card) {
+            state.error = "\u06CC\u06A9 \u06A9\u0627\u0631\u062A \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F.";
+            return;
+          }
+          if (!message.includes("{card}") || !message.includes("{amount}")) {
+            state.error = "\u0645\u062A\u0646 \u0628\u0627\u06CC\u062F {card} \u0648 {amount} \u062F\u0627\u0634\u062A\u0647 \u0628\u0627\u0634\u062F.";
+            return;
+          }
+          if (!rows.length || rows.some((r) => !(r.amount > 0))) {
+            state.error = "\u0628\u0631\u0627\u06CC \u0647\u0631 \u0645\u0634\u062A\u0631\u06CC \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647 \u0645\u0628\u0644\u063A \u0631\u0627 \u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F.";
+            return;
+          }
+          const when = scheduleTime(b.when);
+          job(() => sendPayments(rows, message, card, when));
         },
         targets() {
           if (!state.busy && state.step === "ready") job(loadTargets);
@@ -37049,10 +37223,10 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <section id="ask" hidden>
   <label id="askLabel"></label><input id="value" class="ltr"><button id="answer">\u062A\u0623\u06CC\u06CC\u062F</button>
 </section>
-<nav id="tabs" hidden><button data-tab="main">\u062A\u0645\u062F\u06CC\u062F \u0627\u06A9\u0627\u0646\u062A</button> <button data-tab="studio" class="gray">\u062A\u0628\u0644\u06CC\u063A\u0627\u062A \u0648 \u062A\u062E\u0641\u06CC\u0641</button> <button data-tab="upd" class="gray">\u0622\u067E\u062F\u06CC\u062A</button></nav>
+<nav id="tabs" hidden><button data-tab="main">\u062A\u0645\u062F\u06CC\u062F \u0627\u06A9\u0627\u0646\u062A</button> <button data-tab="pay" class="gray">\u062C\u0648\u0627\u0628\u200C\u0647\u0627 \u0648 \u067E\u0631\u062F\u0627\u062E\u062A</button> <button data-tab="studio" class="gray">\u062A\u0628\u0644\u06CC\u063A\u0627\u062A \u0648 \u062A\u062E\u0641\u06CC\u0641</button> <button data-tab="upd" class="gray">\u0622\u067E\u062F\u06CC\u062A</button></nav>
 <div id="main" hidden>
   <section>
-    <label>\u06CC\u0648\u0632\u0631\u0646\u06CC\u0645\u200C\u0647\u0627 (\u0647\u0631 \u062E\u0637 \u06CC\u06A9\u06CC)</label><textarea id="usernames" class="ltr" rows="7"></textarea>
+    <label>\u06CC\u0648\u0632\u0631\u0646\u06CC\u0645\u200C\u0647\u0627 (\u06CC\u0627 \u06A9\u0644 \u0645\u062A\u0646\u06CC \u06A9\u0647 \u06CC\u0648\u0632\u0631\u0646\u06CC\u0645\u200C\u0647\u0627 \u062F\u0627\u062E\u0644\u0634 \u0627\u0633\u062A)</label><div id="found_note" class="warn"></div><textarea id="usernames" class="ltr" rows="7"></textarea>
     <label>\u067E\u06CC\u0627\u0645\u200C\u0647\u0627\u06CC \u067E\u06CC\u0634\u0646\u0647\u0627\u062F\u06CC (\u0631\u0648\u06CC \u062F\u06A9\u0645\u0647 \u0628\u0632\u0646\u06CC\u062F\u060C \u0628\u0639\u062F \u062F\u0631 \u06A9\u0627\u062F\u0631 \u0648\u06CC\u0631\u0627\u06CC\u0634 \u06A9\u0646\u06CC\u062F)</label><div id="presets"></div>
     <label>\u0645\u062A\u0646 \u067E\u06CC\u0627\u0645</label><textarea id="message" rows="5" dir="auto"></textarea>
     <div class="warn">\u0647\u0631 \u062C\u0627 {username} \u0628\u0646\u0648\u06CC\u0633\u06CC\u062F\u060C \u06CC\u0648\u0632\u0631\u0646\u06CC\u0645 \u0647\u0645\u0627\u0646 \u0645\u0634\u062A\u0631\u06CC \u062C\u0627\u06CC\u06AF\u0632\u06CC\u0646 \u0645\u06CC\u200C\u0634\u0648\u062F.</div>
@@ -37076,6 +37250,28 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
     <button id="deep" class="gray">\u062C\u0633\u062A\u062C\u0648\u06CC \u0639\u0645\u06CC\u0642 (\u06A9\u0646\u062F\u062A\u0631)</button>
   </section>
   <section id="report" hidden></section>
+</div>
+<div id="pay" hidden>
+  <section>
+    <b>\u06A9\u0627\u0631\u062A\u200C\u0647\u0627</b> <span class="warn">(\u0641\u0642\u0637 \u0631\u0648\u06CC \u0647\u0645\u06CC\u0646 \u06A9\u0627\u0645\u067E\u06CC\u0648\u062A\u0631 \u0630\u062E\u06CC\u0631\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F)</span>
+    <select id="card" class="ltr"></select> <button id="delCard" class="gray">\u062D\u0630\u0641 \u06A9\u0627\u0631\u062A \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647</button>
+    <label>\u0627\u0641\u0632\u0648\u062F\u0646 \u06A9\u0627\u0631\u062A \u062C\u062F\u06CC\u062F</label><input id="cardNumber" class="ltr" placeholder="\u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A"><input id="cardHolder" placeholder="\u0646\u0627\u0645 \u0635\u0627\u062D\u0628 \u06A9\u0627\u0631\u062A" style="margin-top:6px">
+    <button id="addCard">\u0630\u062E\u06CC\u0631\u0647 \u06A9\u0627\u0631\u062A</button>
+  </section>
+  <section>
+    <b>\u0645\u062A\u0646 \u067E\u06CC\u0627\u0645 \u067E\u0631\u062F\u0627\u062E\u062A</b><div id="payPresets"></div>
+    <textarea id="payText" rows="9" dir="auto"></textarea>
+    <div class="warn">{card} \u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A\u060C {holder} \u0646\u0627\u0645 \u0635\u0627\u062D\u0628 \u06A9\u0627\u0631\u062A\u060C {amount} \u0645\u0628\u0644\u063A (\u062A\u0648\u0645\u0627\u0646)</div>
+    <label>\u0645\u0628\u0644\u063A \u067E\u06CC\u0634\u200C\u0641\u0631\u0636 (\u062A\u0648\u0645\u0627\u0646)</label><input id="amount" class="ltr" inputmode="numeric" style="width:180px">
+    <div id="amounts"></div>
+    <label>\u0632\u0645\u0627\u0646 \u0627\u0631\u0633\u0627\u0644 (\u062E\u0627\u0644\u06CC = \u0647\u0645\u06CC\u0646 \u0627\u0644\u0627\u0646)</label><input id="payWhen" type="datetime-local" class="ltr" style="width:260px"><br>
+    <button id="replies">\u06F1. \u067E\u06CC\u062F\u0627 \u06A9\u0631\u062F\u0646 \u062C\u0648\u0627\u0628\u200C\u0647\u0627</button>
+  </section>
+  <section id="replyBox" hidden>
+    <table><thead><tr><th></th><th>\u0645\u0634\u062A\u0631\u06CC</th><th>\u062C\u0648\u0627\u0628\u0634</th><th>\u0645\u0628\u0644\u063A</th></tr></thead><tbody id="replyRows"></tbody></table>
+    <button id="paySend">\u06F2. \u0627\u0631\u0633\u0627\u0644 \u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A \u0648 \u0645\u0628\u0644\u063A</button>
+  </section>
+  <section id="payReport" hidden></section>
 </div>
 <div id="studio" hidden>
   <section id="ask_offer" hidden>
@@ -37141,6 +37337,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <button id="logout" class="gray" hidden>\u062E\u0631\u0648\u062C \u0627\u0632 \u0627\u06A9\u0627\u0646\u062A \u062A\u0644\u06AF\u0631\u0627\u0645</button>
 <button id="exit" class="gray">\u0628\u0633\u062A\u0646 \u0628\u0631\u0646\u0627\u0645\u0647</button>
 <script>
+/*EXTRACT*/
 const token = new URLSearchParams(location.search).get('t');
 const $ = (id) => document.getElementById(id);
 let filled = false, shownSkipped = '', shown = '', closed = false;
@@ -37162,8 +37359,8 @@ function render(s) {
   $('askLabel').textContent = s.step === 'password' ? '\u0631\u0645\u0632 \u062A\u0623\u06CC\u06CC\u062F \u062F\u0648 \u0645\u0631\u062D\u0644\u0647\u200C\u0627\u06CC \u062A\u0644\u06AF\u0631\u0627\u0645' : '\u06A9\u062F\u06CC \u06A9\u0647 \u062F\u0631 \u062A\u0644\u06AF\u0631\u0627\u0645 \u0628\u0631\u0627\u06CC\u062A\u0627\u0646 \u0622\u0645\u062F';
   $('value').type = s.step === 'password' ? 'password' : 'text';
   $('tabs').hidden = s.step !== 'ready';
-  for (const t of ['main', 'studio', 'upd']) $(t).hidden = s.step !== 'ready' || tab !== t;
-  renderExtra(s); $('logout').hidden = s.step !== 'ready';
+  for (const t of ['main', 'pay', 'studio', 'upd']) $(t).hidden = s.step !== 'ready' || tab !== t;
+  renderExtra(s); renderPay(s); $('logout').hidden = s.step !== 'ready';
   if (s.step === 'ready' && !filled) { $('usernames').value = s.form.usernames; $('message').value = s.form.message; $('days').value = s.form.days ?? 20; filled = true; }
   for (const b of document.querySelectorAll('button')) b.disabled = s.busy && b.id !== 'exit';
   const sig = JSON.stringify(s.results);
@@ -37171,11 +37368,13 @@ function render(s) {
     shown = sig; $('rows').textContent = '';
     for (const m of s.results) {
       const tr = document.createElement('tr');
-      const box = document.createElement('input'); box.type = 'checkbox'; box.value = m.id; box.checked = !m.multiple;
+      const box = document.createElement('input'); box.type = 'checkbox'; box.value = m.id; box.checked = !m.multiple && !m.recent;
       cell(tr, box); cell(tr, m.username).dir = 'ltr';
       const who = cell(tr, m.name);
       if (m.multiple) { const w = document.createElement('div'); w.className = 'warn'; w.textContent = '\u062F\u0631 \u0686\u0646\u062F \u0686\u062A \u067E\u06CC\u062F\u0627 \u0634\u062F\u061B \u062E\u0648\u062F\u062A\u0627\u0646 \u062A\u06CC\u06A9 \u0628\u0632\u0646\u06CC\u062F'; who.append(w); }
       cell(tr, new Date(m.date * 1000).toLocaleDateString('fa-IR') + ' \u2014 ' + m.snippet).dir = 'auto';
+      if (m.recent) { const w = document.createElement('div'); w.className = 'warn';
+        w.textContent = '\u26A0\uFE0F ' + (m.recent.mine ? '\u0634\u0645\u0627' : '\u0645\u0634\u062A\u0631\u06CC') + ' \u062F\u0631 \u06F3 \u0631\u0648\u0632 \u0627\u062E\u06CC\u0631 \u067E\u06CC\u0627\u0645 \u062F\u0627\u062F\u0647 (' + new Date(m.recent.date * 1000).toLocaleDateString('fa-IR') + '): \xAB' + m.recent.text + '\xBB \u2014 \u0634\u0627\u06CC\u062F \u062A\u0645\u062F\u06CC\u062F \u0634\u062F\u0647'; who.append(w); }
       const done = document.createElement('button'); done.className = 'gray'; done.textContent = '\u062A\u0645\u062F\u06CC\u062F \u06A9\u0631\u062F';
       done.onclick = () => call('renewed', { names: m.username });
       cell(tr, done);
@@ -37202,7 +37401,18 @@ function render(s) {
 }
 $('connect').onclick = () => call('connect', Object.fromEntries(['apiId','apiHash','phone','proxyHost','proxyPort'].map((i) => [i, $(i).value])));
 $('answer').onclick = () => { call('answer', { value: $('value').value }); $('value').value = ''; };
-$('search').onclick = () => call('search', { usernames: $('usernames').value, message: $('message').value, days: $('days').value });
+$('search').onclick = () => {
+  const raw = $('usernames').value;
+  if (!isPlainList(raw)) {
+    const names = extractUsernames(raw);
+    if (!names.length) return alert('\u06CC\u0648\u0632\u0631\u0646\u06CC\u0645\u06CC \u062F\u0631 \u0645\u062A\u0646 \u067E\u06CC\u062F\u0627 \u0646\u0634\u062F.');
+    $('usernames').value = names.join('\\n');
+    $('found_note').textContent = names.length + ' \u06CC\u0648\u0632\u0631\u0646\u06CC\u0645 \u0627\u0632 \u0645\u062A\u0646 \u067E\u06CC\u062F\u0627 \u0634\u062F. \u0644\u06CC\u0633\u062A \u0631\u0627 \u0628\u0631\u0631\u0633\u06CC \u06A9\u0646\u06CC\u062F \u0648 \u062F\u0648\u0628\u0627\u0631\u0647 \xAB\u062C\u0633\u062A\u062C\u0648\xBB \u0631\u0627 \u0628\u0632\u0646\u06CC\u062F.';
+    return;
+  }
+  $('found_note').textContent = '';
+  call('search', { usernames: $('usernames').value, message: $('message').value, days: $('days').value });
+};
 $('renewed').onclick = () => { if ($('renewedNames').value.trim()) { call('renewed', { names: $('renewedNames').value }); $('renewedNames').value = ''; } };
 $('copy').onclick = () => navigator.clipboard.writeText($('names').textContent.split(', ').join('\\n'));
 $('deep').onclick = () => call('deep', {});
@@ -37224,6 +37434,58 @@ for (const [name, body] of PRESETS) {
   b.onclick = () => { $('message').value = body; };
   $('presets').append(b);
 }
+const PAY_PRESETS = [
+  ['\u062F\u0648\u0633\u062A\u0627\u0646\u0647', '\u0645\u0645\u0646\u0648\u0646 \u06A9\u0647 \u062A\u0645\u062F\u06CC\u062F \u0645\u06CC\u200C\u06A9\u0646\u06CC\u062F \u{1F64F}\\n\\n\u0645\u0628\u0644\u063A: {amount} \u062A\u0648\u0645\u0627\u0646\\n\u{1F4B3} {card}\\n\u0628\u0647 \u0646\u0627\u0645 {holder}\\n\\n\u0628\u0639\u062F \u0627\u0632 \u0648\u0627\u0631\u06CC\u0632\u060C \u0639\u06A9\u0633 \u0631\u0633\u06CC\u062F \u0631\u0648 \u0647\u0645\u06CC\u0646\u200C\u062C\u0627 \u0628\u0641\u0631\u0633\u062A\u06CC\u062F \u062A\u0627 \u0633\u0631\u06CC\u0639 \u062A\u0645\u062F\u06CC\u062F\u0634 \u06A9\u0646\u0645 \u{1F331}'],
+  ['\u06A9\u0648\u062A\u0627\u0647', '\u062D\u062A\u0645\u0627 \u{1F60A}\\n\u0645\u0628\u0644\u063A {amount} \u062A\u0648\u0645\u0627\u0646\\n\u{1F4B3} {card}\\n({holder})\\n\u0631\u0633\u06CC\u062F \u0631\u0648 \u06A9\u0647 \u0628\u0641\u0631\u0633\u062A\u06CC\u062F \u062A\u0645\u062F\u06CC\u062F \u0645\u06CC\u200C\u06A9\u0646\u0645.'],
+];
+for (const [name, body] of PAY_PRESETS) {
+  const b = document.createElement('button'); b.className = 'gray'; b.textContent = name; b.style.marginLeft = '6px';
+  b.onclick = () => { $('payText').value = body; };
+  $('payPresets').append(b);
+}
+$('payText').value = PAY_PRESETS[0][1];
+const setAmount = (v) => { $('amount').value = v; for (const x of document.querySelectorAll('#replyRows input.amt')) x.value = v; };
+for (const v of [300000, 500000, 700000, 650000, 1200000, 1800000]) {
+  const b = document.createElement('button'); b.className = 'gray'; b.textContent = v.toLocaleString('fa-IR'); b.style.marginLeft = '4px';
+  b.onclick = () => setAmount(v); $('amounts').append(b);
+}
+$('amount').oninput = () => setAmount($('amount').value);
+let cardSig = '', replySig = '';
+const spaced = (n) => n.replace(/(\\d{4})(?=\\d)/g, '$1 ');
+function renderPay(s) {
+  const cs = JSON.stringify(s.cards);
+  if (cs !== cardSig) {
+    cardSig = cs; const keep = $('card').value; $('card').textContent = '';
+    for (const c of s.cards) $('card').add(new Option(spaced(c.number) + ' \u2014 ' + c.holder, c.number));
+    if (s.cards.some((c) => c.number === keep)) $('card').value = keep;
+  }
+  const rs = JSON.stringify(s.replies);
+  if (rs !== replySig) {
+    replySig = rs; $('replyRows').textContent = '';
+    for (const r of s.replies) {
+      const tr = document.createElement('tr');
+      const box = document.createElement('input'); box.type = 'checkbox'; box.value = r.id; box.checked = r.yes; cell(tr, box);
+      cell(tr, r.name + (r.username ? ' (' + r.username + ')' : ''));
+      cell(tr, (r.yes ? '\u2705 ' : '\u2754 ') + r.text).dir = 'auto';
+      const amt = document.createElement('input'); amt.className = 'ltr amt'; amt.value = $('amount').value; amt.style.width = '120px'; cell(tr, amt);
+      $('replyRows').append(tr);
+    }
+  }
+  $('replyBox').hidden = !s.replies.length;
+  $('payReport').hidden = !s.payReport.length; $('payReport').textContent = '';
+  for (const line of s.payReport) { const d = document.createElement('div'); d.textContent = line; $('payReport').append(d); }
+}
+$('addCard').onclick = async () => { await call('addCard', { number: $('cardNumber').value, holder: $('cardHolder').value }); };
+$('delCard').onclick = () => { if ($('card').value && confirm('\u0627\u06CC\u0646 \u06A9\u0627\u0631\u062A \u062D\u0630\u0641 \u0634\u0648\u062F\u061F')) call('delCard', { number: $('card').value }); };
+$('replies').onclick = () => { replySig = ''; call('replies', {}); };
+$('paySend').onclick = () => {
+  const rows = [...document.querySelectorAll('#replyRows tr')].filter((tr) => tr.querySelector('input[type=checkbox]').checked)
+    .map((tr) => ({ id: Number(tr.querySelector('input[type=checkbox]').value), amount: tr.querySelector('input.amt').value }));
+  const card = $('card').selectedOptions[0];
+  if (!rows.length || !card) return alert('\u0645\u0634\u062A\u0631\u06CC \u0648 \u06A9\u0627\u0631\u062A \u0631\u0627 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F.');
+  if (confirm('\u0628\u0631\u0627\u06CC ' + rows.length + ' \u0646\u0641\u0631 \u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A \u0632\u06CC\u0631 \u0627\u0631\u0633\u0627\u0644 \u0634\u0648\u062F\u061F\\n' + card.textContent + '\\n\\n' + $('payText').value))
+    call('pay', { rows, card: card.value, message: $('payText').value, when: $('payWhen').value ? new Date($('payWhen').value).getTime() : 0 });
+};
 /*STUDIO*/
 call('state');
 </script></body></html>
@@ -37245,6 +37507,13 @@ var require_fonts = __commonJS({
   }
 });
 
+// extract.txt
+var require_extract = __commonJS({
+  "extract.txt"(exports2, module2) {
+    module2.exports = "// Pick account names out of a pasted message (a report, a panel export, a forwarded list).\nconst NOT_NAMES = /^(user|username|users|pass|password|name|vpn|nay|nayvpn|config|sub|expire|expired|expiry|date|day|days|month|gb|mb|unlimited|active|disabled|ios|android|iphone|v2ray|vless|vmess|trojan|total|used|remaining|status|id)$/i;\nfunction extractUsernames(text) {\n  const clean = text.replace(/[a-z][a-z0-9+.-]*:\\/\\/\\S+/gi, ' ').replace(/\\S+@\\S+\\.\\S+|@\\w+/g, ' ');\n  const found = new Map();\n  const add = (t) => {\n    t = t.replace(/^[._-]+|[._-]+$/g, '');\n    if (t.length < 3 || !/[A-Za-z]/.test(t) || NOT_NAMES.test(t)) return;\n    if (/^\\d+(\\.\\d+)?(gb|g|mb|d|day|days|month|m|h)$/i.test(t)) return;\n    if (!found.has(t.toLowerCase())) found.set(t.toLowerCase(), t);\n  };\n  for (const line of clean.split('\\n')) {\n    const labelled = line.match(/(?:user ?name|user|\u06CC\u0648\u0632\u0631 ?\u0646\u06CC\u0645|\u06CC\u0648\u0632\u0631|\u0646\u0627\u0645 \u06A9\u0627\u0631\u0628\u0631\u06CC)\\s*[:\uFF1A=\\-]\\s*([A-Za-z0-9_.-]+)/i);\n    if (labelled) { add(labelled[1]); continue; }\n    const tokens = line.match(/[A-Za-z0-9_.-]+/g) || [];\n    const strong = tokens.filter((t) => /[A-Za-z]/.test(t) && /[0-9_]/.test(t));\n    if (strong.length) strong.forEach(add);\n    else if (tokens.length === 1) add(tokens[0]);\n  }\n  return [...found.values()];\n}\n// True when every line is already just one name.\nconst isPlainList = (text) => text.split('\\n').every((l) => !l.trim() || /^[A-Za-z0-9_.-]+$/.test(l.trim()));\n";
+  }
+});
+
 // main.js
 var path = require("path");
 var os = require("os");
@@ -37258,8 +37527,9 @@ var { createApp } = require_app();
 var page = require_ui();
 var studio = require_studio();
 var fonts = require_fonts();
-var html = page.replace("/*STUDIO*/", () => studio).replace("/*FONTS*/", () => fonts);
-var VERSION = 5;
+var extract = require_extract();
+var html = page.replace("/*STUDIO*/", () => studio).replace("/*FONTS*/", () => fonts).replace("/*EXTRACT*/", () => extract);
+var VERSION = 8;
 function makeClient(cfg, session) {
   const options = { connectionRetries: 3, floodSleepThreshold: 60, baseLogger: new Logger(LogLevel.NONE) };
   if (cfg.proxyHost && cfg.proxyPort) options.proxy = { ip: cfg.proxyHost, port: cfg.proxyPort, socksType: 5 };
@@ -37295,6 +37565,7 @@ function start() {
     html,
     token,
     version: VERSION,
+    defaultRepo: "amirhsh2047/vpn-renew",
     onExit: () => process.exit(0),
     onRestart: () => {
       global.__vpnKeep = { port: server.address().port, token };
