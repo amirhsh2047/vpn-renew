@@ -36523,6 +36523,49 @@ var require_pay = __commonJS({
   }
 });
 
+// ledger.js
+var require_ledger = __commonJS({
+  "ledger.js"(exports2, module2) {
+    "use strict";
+    var DAY = 864e5;
+    var same = (a, b) => String(a || "").toLowerCase() === String(b || "").toLowerCase();
+    function reminderFor(book, sale) {
+      return [...book.reminders].reverse().find((r) => (!sale.chatId || r.chatId === sale.chatId) && (sale.username ? same(r.username, sale.username) : !!sale.chatId) && r.t <= sale.t && sale.t - r.t < 30 * DAY);
+    }
+    function stats(book, now = Date.now()) {
+      const recent = book.reminders.filter((r) => r.t <= now && now - r.t < 30 * DAY);
+      const paid = new Set(book.sales.map((s) => reminderFor(book, s)).filter(Boolean));
+      const by = /* @__PURE__ */ new Map();
+      for (const r of recent) {
+        const row = by.get(r.label) || { label: r.label, sent: 0, paid: 0 };
+        row.sent++;
+        if (paid.has(r)) row.paid++;
+        by.set(r.label, row);
+      }
+      return {
+        sent: recent.length,
+        paid: recent.filter((r) => paid.has(r)).length,
+        labels: [...by.values()].sort((a, b) => b.paid / b.sent - a.paid / a.sent)
+      };
+    }
+    function due(book, history, now = Date.now()) {
+      const paid = new Set(book.sales.map((s) => reminderFor(book, s)).filter(Boolean));
+      const latest = /* @__PURE__ */ new Map();
+      for (const r of book.reminders) latest.set(r.chatId + "|" + r.username.toLowerCase(), r);
+      return [...latest.values()].filter((r) => {
+        const h = history[r.username.toLowerCase()];
+        return !r.followed && !paid.has(r) && now - r.t >= 2 * DAY && now - r.t < 10 * DAY && !(h && h.type === "renewed" && h.t >= r.t);
+      });
+    }
+    function withoutInvite(text, handle) {
+      const h = "@" + handle.toLowerCase();
+      const out = text.split(/\n\s*\n/).filter((p) => !p.toLowerCase().includes(h) || /\{(username|card|amount|holder)\}|\d{16}/.test(p));
+      return out.join("\n\n").trim() || text;
+    }
+    module2.exports = { stats, due, withoutInvite, reminderFor };
+  }
+});
+
 // app.js
 var require_app = __commonJS({
   "app.js"(exports2, module2) {
@@ -36532,6 +36575,7 @@ var require_app = __commonJS({
     var path2 = require("path");
     var updater = require_update();
     var pay = require_pay();
+    var ledger = require_ledger();
     var { Api } = require_telegram();
     var { CustomFile } = require_uploads();
     var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -36637,6 +36681,104 @@ var require_app = __commonJS({
         promoReport: [],
         form: load("form.json", { usernames: "", message: "" })
       };
+      const book = { reminders: [], sales: [], pending: [], ...load("ledger.json", {}) };
+      let followups = [];
+      let members = /* @__PURE__ */ new Map();
+      Object.assign(state, { sales: [], pending: [], stats: null, followups: [], followReport: [], memberNote: "" });
+      const handle = () => state.form.channel || "Nayvpn0";
+      function refresh() {
+        state.sales = book.sales;
+        state.pending = book.pending;
+        state.stats = ledger.stats(book);
+      }
+      function keep() {
+        book.reminders = book.reminders.filter((r) => Date.now() - r.t < 180 * DAY);
+        save("ledger.json", book);
+        refresh();
+      }
+      refresh();
+      async function isMember(chat) {
+        if (state.form.memberCheck === false) return null;
+        const key = String(chat.id || chat);
+        if (members.has(key)) return members.get(key);
+        let result = null;
+        try {
+          const r = await client.invoke(new Api.channels.GetParticipant({ channel: handle(), participant: chat }));
+          const p = r.participant;
+          result = !(p.className === "ChannelParticipantLeft" || p.className === "ChannelParticipantBanned" && p.left);
+        } catch (e) {
+          if (e.errorMessage === "USER_NOT_PARTICIPANT") result = false;
+          else if (e.errorMessage === "CHAT_ADMIN_REQUIRED") state.memberNote = "\u0628\u0631\u0631\u0633\u06CC \u0639\u0636\u0648\u06CC\u062A \u0627\u0646\u062C\u0627\u0645 \u0646\u0634\u062F: \u0627\u06CC\u0646 \u0627\u06A9\u0627\u0646\u062A \u0627\u062F\u0645\u06CC\u0646 \u06A9\u0627\u0646\u0627\u0644 \u0646\u06CC\u0633\u062A.";
+          else state.memberNote = "\u0628\u0631\u0631\u0633\u06CC \u0639\u0636\u0648\u06CC\u062A \u0628\u0631\u0627\u06CC \u0628\u0639\u0636\u06CC \u0627\u0641\u0631\u0627\u062F \u0645\u0645\u06A9\u0646 \u0646\u0634\u062F: " + faError(e);
+        }
+        members.set(key, result);
+        return result;
+      }
+      const personal = async (chat, text) => await isMember(chat) ? ledger.withoutInvite(text, handle()) : text;
+      async function findFollowups() {
+        followups = [];
+        state.followups = [];
+        state.followReport = [];
+        const due = ledger.due(book, history);
+        const wanted = new Set(due.map((r) => r.chatId));
+        const chats = /* @__PURE__ */ new Map();
+        if (wanted.size) {
+          for await (const d of client.iterDialogs({})) {
+            const e = d.entity;
+            if (e && wanted.has(String(e.id)) && isCustomer(e, myId)) chats.set(String(e.id), e);
+            if (chats.size === wanted.size) break;
+          }
+        }
+        for (const r of due) {
+          const chat = chats.get(r.chatId);
+          if (!chat) continue;
+          state.progress = `\u0628\u0631\u0631\u0633\u06CC: ${r.username}`;
+          let went = false;
+          let talked = false;
+          for await (const msg of client.iterMessages(chat, { limit: 30 })) {
+            const at = msg.date * 1e3;
+            if (at < r.t - 5 * 6e4) break;
+            if (!msg.out || at > r.t + 30 * 6e4) talked = true;
+            else if (contains(msg.message, r.username)) went = true;
+          }
+          if (went && !talked) followups.push({ r, chat });
+        }
+        state.followups = followups.map((f, id) => ({ id, username: f.r.username, name: f.r.name, t: f.r.t }));
+        if (!followups.length) state.followReport = ["\u0641\u0639\u0644\u0627 \u06A9\u0633\u06CC \u0646\u06CC\u0627\u0632 \u0628\u0647 \u067E\u06CC\u06AF\u06CC\u0631\u06CC \u0646\u062F\u0627\u0631\u062F."];
+      }
+      async function sendFollowups(list, message) {
+        state.followReport = [];
+        members = /* @__PURE__ */ new Map();
+        state.memberNote = "";
+        for (let i = 0; i < list.length; i++) {
+          const { r, chat } = list[i];
+          if (r.followed) continue;
+          state.progress = `\u067E\u06CC\u06AF\u06CC\u0631\u06CC ${i + 1} \u0627\u0632 ${list.length}: ${r.username}`;
+          try {
+            const text = await personal(chat, message);
+            await client.sendMessage(chat, { message: text.split("{username}").join(r.username), replyTo: r.msgId, parseMode: false });
+            r.followed = true;
+            keep();
+            state.followReport.push(`${r.username} \u2190 ${r.name}: \u0627\u0631\u0633\u0627\u0644 \u0634\u062F \u2705`);
+          } catch (e) {
+            if (e.errorMessage === "PEER_FLOOD") {
+              state.followReport.push("\u062A\u0644\u06AF\u0631\u0627\u0645 \u0627\u06A9\u0627\u0646\u062A \u0631\u0627 \u0645\u062D\u062F\u0648\u062F \u06A9\u0631\u062F. \u0645\u062A\u0648\u0642\u0641 \u0634\u062F.");
+              break;
+            }
+            if (e.seconds) {
+              state.followReport.push(faError(e) + " \u0645\u062A\u0648\u0642\u0641 \u0634\u062F.");
+              break;
+            }
+            state.followReport.push(`${r.username}: \u0646\u0627\u0645\u0648\u0641\u0642 (${faError(e)})`);
+          }
+          if (i < list.length - 1) await sleep(delay());
+        }
+      }
+      function addSale(sale) {
+        book.sales.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), t: Date.now(), ...sale });
+        if (sale.username) record(sale.username, "renewed");
+        keep();
+      }
       const ask = (step) => new Promise((resolve) => {
         state.step = step;
         state.busy = false;
@@ -36790,6 +36932,8 @@ var require_app = __commonJS({
       }
       async function sendPayments(rows, message, card, when) {
         state.payReport = [];
+        members = /* @__PURE__ */ new Map();
+        state.memberNote = "";
         for (let i = 0; i < rows.length; i++) {
           const { a, amount } = rows[i];
           if (a.done) {
@@ -36798,7 +36942,8 @@ var require_app = __commonJS({
           }
           state.progress = `\u0627\u0631\u0633\u0627\u0644 ${i + 1} \u0627\u0632 ${rows.length}: ${a.name}`;
           const number = card.number;
-          const text = message.split("{username}").join(a.username).split("{amount}").join(amount.toLocaleString("fa-IR")).split("{holder}").join(card.holder).split("{card}").join(number);
+          const body = await personal(a.chat, message);
+          const text = body.split("{username}").join(a.username).split("{amount}").join(amount.toLocaleString("fa-IR")).split("{holder}").join(card.holder).split("{card}").join(number);
           const at = text.indexOf(number);
           try {
             await client.sendMessage(a.chat, {
@@ -36809,6 +36954,10 @@ var require_app = __commonJS({
               schedule: when ? when + i * 20 : void 0
             });
             a.done = true;
+            const chatId = String(a.chat.id);
+            book.pending = book.pending.filter((p) => !(p.chatId === chatId && p.username === a.username));
+            book.pending.push({ id: Date.now().toString(36) + i, t: Date.now(), chatId, username: a.username, name: a.name, amount });
+            keep();
             state.payReport.push(`${a.name}: ${when ? "\u0632\u0645\u0627\u0646\u200C\u0628\u0646\u062F\u06CC \u0634\u062F \u{1F552}" : "\u0627\u0631\u0633\u0627\u0644 \u0634\u062F \u2705"}`);
           } catch (e) {
             if (e.errorMessage === "PEER_FLOOD") {
@@ -36850,23 +36999,26 @@ var require_app = __commonJS({
       }
       async function publishPromo(targets, text, image, when, people) {
         state.promoReport = [];
+        members = /* @__PURE__ */ new Map();
+        state.memberNote = "";
         const jpg = image ? Buffer.from(String(image).replace(/^data:image\/jpeg;base64,/, ""), "base64") : null;
         for (let i = 0; i < targets.length; i++) {
           const t = targets[i];
           const at = when ? when + (people ? i * 20 : 0) : 0;
           state.progress = `\u0627\u0631\u0633\u0627\u0644 ${i + 1} \u0627\u0632 ${targets.length}: ${t.name}`;
           try {
+            const body = people ? await personal(t.entity, text) : text;
             if (jpg) {
-              const fits = text.length <= 1024;
+              const fits = body.length <= 1024;
               await client.sendFile(t.entity, {
                 file: new CustomFile("poster.jpg", jpg.length, "", jpg),
-                caption: fits ? text : "",
+                caption: fits ? body : "",
                 parseMode: false,
                 scheduleDate: at || void 0
               });
-              if (!fits) await client.sendMessage(t.entity, { message: text, parseMode: false, schedule: at || void 0 });
+              if (!fits) await client.sendMessage(t.entity, { message: body, parseMode: false, schedule: at || void 0 });
             } else {
-              await client.sendMessage(t.entity, { message: text, parseMode: false, schedule: at || void 0 });
+              await client.sendMessage(t.entity, { message: body, parseMode: false, schedule: at || void 0 });
             }
             state.promoReport.push(`${t.name}: ${at ? "\u0632\u0645\u0627\u0646\u200C\u0628\u0646\u062F\u06CC \u0634\u062F \u{1F552}" : "\u0627\u0631\u0633\u0627\u0644 \u0634\u062F \u2705"}`);
           } catch (e) {
@@ -36883,8 +37035,10 @@ var require_app = __commonJS({
           if (people && i < targets.length - 1) await sleep(delay());
         }
       }
-      async function send(ids, message, when) {
+      async function send(ids, message, when, tag) {
         state.report = [];
+        members = /* @__PURE__ */ new Map();
+        state.memberNote = "";
         const selected = ids.map((i) => matches[i]).filter(Boolean);
         const already = new Set(selected.map((m) => m.username).filter(blocked));
         for (let i = 0; i < selected.length; i++) {
@@ -36895,13 +37049,23 @@ var require_app = __commonJS({
             continue;
           }
           try {
+            const text = await personal(m.chat, message);
             await client.sendMessage(m.chat, {
-              message: message.split("{username}").join(m.username),
+              message: text.split("{username}").join(m.username),
               replyTo: m.msgId,
               parseMode: false,
               schedule: when ? when + i * 20 : void 0
             });
             record(m.username, "sent");
+            book.reminders.push({
+              t: when ? (when + i * 20) * 1e3 : Date.now(),
+              chatId: String(m.chat.id),
+              username: m.username,
+              name: m.name,
+              msgId: m.msgId,
+              label: tag
+            });
+            keep();
             state.report.push(`${m.username} \u2190 ${m.name}: ${when ? "\u0632\u0645\u0627\u0646\u200C\u0628\u0646\u062F\u06CC \u0634\u062F \u{1F552}" : "\u0627\u0631\u0633\u0627\u0644 \u0634\u062F \u2705"}`);
           } catch (e) {
             if (e.errorMessage === "PEER_FLOOD") {
@@ -37095,6 +37259,54 @@ var require_app = __commonJS({
             state.updateNote = e.message === "HASH_MISMATCH" ? "\u0641\u0627\u06CC\u0644 \u0622\u067E\u062F\u06CC\u062A \u0628\u0627 \u0645\u0634\u062E\u0635\u0627\u062A \u0622\u0646 \u0646\u0645\u06CC\u200C\u062E\u0648\u0627\u0646\u062F \u0648 \u0646\u0635\u0628 \u0646\u0634\u062F. \u0647\u0631 \u062F\u0648 \u0641\u0627\u06CC\u0644 \u0631\u0627 \u062F\u0648\u0628\u0627\u0631\u0647 \u0622\u067E\u0644\u0648\u062F \u06A9\u0646\u06CC\u062F \u0648 \u0686\u0646\u062F \u062F\u0642\u06CC\u0642\u0647 \u0635\u0628\u0631 \u06A9\u0646\u06CC\u062F." : "\u062F\u0627\u0646\u0644\u0648\u062F \u0622\u067E\u062F\u06CC\u062A \u0646\u0627\u0645\u0648\u0641\u0642 \u0628\u0648\u062F: " + e.message;
           }
         },
+        paid(b) {
+          const p = book.pending.find((x) => x.id === String(b.id));
+          if (!p) return;
+          book.pending = book.pending.filter((x) => x !== p);
+          addSale({ chatId: p.chatId, username: p.username, name: p.name, amount: p.amount });
+        },
+        dropPending(b) {
+          book.pending = book.pending.filter((x) => x.id !== String(b.id));
+          keep();
+        },
+        addSale(b) {
+          const username = String(b.username || "").trim().slice(0, 64);
+          const amount = Number(pay.latin(b.amount).replace(/[^0-9]/g, ""));
+          if (!username || !(amount > 0)) {
+            state.error = "\u06CC\u0648\u0632\u0631\u0646\u06CC\u0645 \u0648 \u0645\u0628\u0644\u063A \u0631\u0627 \u0648\u0627\u0631\u062F \u06A9\u0646\u06CC\u062F.";
+            return;
+          }
+          state.error = "";
+          const r = [...book.reminders].reverse().find((x) => x.username.toLowerCase() === username.toLowerCase());
+          addSale({ username, amount, chatId: r ? r.chatId : "", name: r ? r.name : "" });
+        },
+        delSale(b) {
+          const s = book.sales.find((x) => x.id === String(b.id));
+          if (!s) return;
+          book.sales = book.sales.filter((x) => x !== s);
+          if (s.username && !book.sales.some((x) => x.username === s.username)) record(s.username, "allow");
+          keep();
+        },
+        channel(b) {
+          state.form.channel = String(b.channel || "").trim().replace(/^.*t\.me\//, "").replace(/^@/, "") || "Nayvpn0";
+          state.form.memberCheck = !!b.memberCheck;
+          save("form.json", state.form);
+          members = /* @__PURE__ */ new Map();
+          state.memberNote = "";
+        },
+        followups() {
+          if (!state.busy && state.step === "ready") job(findFollowups);
+        },
+        followSend(b) {
+          if (state.busy || state.step !== "ready") return;
+          const message = String(b.message || "").trim();
+          const list = (b.ids || []).map((i) => followups[i]).filter(Boolean);
+          if (!message || !list.length) {
+            state.error = "\u0645\u062A\u0646 \u067E\u06CC\u06AF\u06CC\u0631\u06CC \u0648 \u062D\u062F\u0627\u0642\u0644 \u06CC\u06A9 \u0645\u0634\u062A\u0631\u06CC \u0644\u0627\u0632\u0645 \u0627\u0633\u062A.";
+            return;
+          }
+          job(() => sendFollowups(list, message));
+        },
         deep() {
           if (!state.busy && state.step === "ready") job(deepSearch);
         },
@@ -37108,7 +37320,8 @@ var require_app = __commonJS({
           state.form.message = message;
           save("form.json", state.form);
           const when = scheduleTime(b.when);
-          job(() => send(b.ids || [], message, when));
+          const tag = String(b.label || "\u0645\u062A\u0646 \u062F\u0644\u062E\u0648\u0627\u0647").slice(0, 60);
+          job(() => send(b.ids || [], message, when, tag));
         },
         async logout() {
           if (state.busy) return;
@@ -37223,7 +37436,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <section id="ask" hidden>
   <label id="askLabel"></label><input id="value" class="ltr"><button id="answer">\u062A\u0623\u06CC\u06CC\u062F</button>
 </section>
-<nav id="tabs" hidden><button data-tab="main">\u062A\u0645\u062F\u06CC\u062F \u0627\u06A9\u0627\u0646\u062A</button> <button data-tab="pay" class="gray">\u062C\u0648\u0627\u0628\u200C\u0647\u0627 \u0648 \u067E\u0631\u062F\u0627\u062E\u062A</button> <button data-tab="studio" class="gray">\u062A\u0628\u0644\u06CC\u063A\u0627\u062A \u0648 \u062A\u062E\u0641\u06CC\u0641</button> <button data-tab="upd" class="gray">\u0622\u067E\u062F\u06CC\u062A</button></nav>
+<nav id="tabs" hidden><button data-tab="main">\u062A\u0645\u062F\u06CC\u062F \u0627\u06A9\u0627\u0646\u062A</button> <button data-tab="pay" class="gray">\u062C\u0648\u0627\u0628\u200C\u0647\u0627 \u0648 \u067E\u0631\u062F\u0627\u062E\u062A</button> <button data-tab="rep" class="gray">\u06AF\u0632\u0627\u0631\u0634 \u0648 \u067E\u06CC\u06AF\u06CC\u0631\u06CC</button> <button data-tab="studio" class="gray">\u062A\u0628\u0644\u06CC\u063A\u0627\u062A \u0648 \u062A\u062E\u0641\u06CC\u0641</button> <button data-tab="upd" class="gray">\u0622\u067E\u062F\u06CC\u062A</button></nav>
 <div id="main" hidden>
   <section>
     <label>\u06CC\u0648\u0632\u0631\u0646\u06CC\u0645\u200C\u0647\u0627 (\u06CC\u0627 \u06A9\u0644 \u0645\u062A\u0646\u06CC \u06A9\u0647 \u06CC\u0648\u0632\u0631\u0646\u06CC\u0645\u200C\u0647\u0627 \u062F\u0627\u062E\u0644\u0634 \u0627\u0633\u062A)</label><div id="found_note" class="warn"></div><textarea id="usernames" class="ltr" rows="7"></textarea>
@@ -37272,6 +37485,32 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
     <button id="paySend">\u06F2. \u0627\u0631\u0633\u0627\u0644 \u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A \u0648 \u0645\u0628\u0644\u063A</button>
   </section>
   <section id="payReport" hidden></section>
+</div>
+<div id="rep" hidden>
+  <section>
+    <b>\u0641\u0631\u0648\u0634</b><div id="totals"></div><div id="conversion"></div><table><tbody id="labelRows"></tbody></table>
+  </section>
+  <section>
+    <b>\u0645\u0646\u062A\u0638\u0631 \u067E\u0631\u062F\u0627\u062E\u062A</b> <span class="warn">\u0642\u0628\u0644 \u0627\u0632 \u0632\u062F\u0646 \xAB\u067E\u0631\u062F\u0627\u062E\u062A \u0634\u062F\xBB \u062D\u0633\u0627\u0628 \u0628\u0627\u0646\u06A9\u06CC \u0631\u0627 \u0646\u06AF\u0627\u0647 \u06A9\u0646\u06CC\u062F\u061B \u0639\u06A9\u0633 \u0631\u0633\u06CC\u062F \u0642\u0627\u0628\u0644 \u062C\u0639\u0644 \u0627\u0633\u062A.</span>
+    <div id="pendingRows"></div>
+    <label>\u062B\u0628\u062A \u0641\u0631\u0648\u0634 \u062F\u0633\u062A\u06CC</label><input id="saleUser" class="ltr" placeholder="username"><input id="saleAmount" class="ltr" inputmode="numeric" placeholder="\u0645\u0628\u0644\u063A (\u062A\u0648\u0645\u0627\u0646)" style="margin-top:6px">
+    <button id="addSale">\u062B\u0628\u062A \u0641\u0631\u0648\u0634</button>
+    <details><summary>\u0622\u062E\u0631\u06CC\u0646 \u0641\u0631\u0648\u0634\u200C\u0647\u0627</summary><div id="saleRows"></div></details>
+  </section>
+  <section>
+    <b>\u067E\u06CC\u06AF\u06CC\u0631\u06CC \u062F\u0648\u0645</b> <div class="warn">\u06A9\u0633\u0627\u0646\u06CC \u06A9\u0647 \u06F2 \u062A\u0627 \u06F1\u06F0 \u0631\u0648\u0632 \u067E\u06CC\u0634 \u06CC\u0627\u062F\u0622\u0648\u0631\u06CC \u06AF\u0631\u0641\u062A\u0647\u200C\u0627\u0646\u062F \u0648 \u062C\u0648\u0627\u0628\u06CC \u0646\u062F\u0627\u062F\u0647\u200C\u0627\u0646\u062F. \u0647\u0631 \u0645\u0648\u0631\u062F \u0641\u0642\u0637 \u06CC\u06A9 \u0628\u0627\u0631. \u06CC\u0627\u062F\u0622\u0648\u0631\u06CC\u200C\u0647\u0627\u06CC \u0642\u0628\u0644 \u0627\u0632 \u0627\u06CC\u0646 \u0646\u0633\u062E\u0647 \u062D\u0633\u0627\u0628 \u0646\u0645\u06CC\u200C\u0634\u0648\u0646\u062F.</div>
+    <textarea id="followText" rows="5" dir="auto"></textarea>
+    <button id="followFind" class="gray">\u067E\u06CC\u062F\u0627 \u06A9\u0631\u062F\u0646</button>
+    <div id="followRows"></div>
+    <button id="followSend" hidden>\u0627\u0631\u0633\u0627\u0644 \u067E\u06CC\u06AF\u06CC\u0631\u06CC</button>
+    <div id="followReport"></div>
+  </section>
+  <section>
+    <b>\u06A9\u0627\u0646\u0627\u0644</b>
+    <label>\u0622\u06CC\u062F\u06CC \u06A9\u0627\u0646\u0627\u0644</label><input id="channelName" class="ltr">
+    <label><input type="checkbox" id="memberCheck"> \u0628\u0631\u0627\u06CC \u06A9\u0633\u0627\u0646\u06CC \u06A9\u0647 \u0639\u0636\u0648 \u0647\u0633\u062A\u0646\u062F\u060C \u0645\u062A\u0646 \u062F\u0639\u0648\u062A \u062D\u0630\u0641 \u0634\u0648\u062F (\u0627\u06CC\u0646 \u0627\u06A9\u0627\u0646\u062A \u0628\u0627\u06CC\u062F \u0627\u062F\u0645\u06CC\u0646 \u06A9\u0627\u0646\u0627\u0644 \u0628\u0627\u0634\u062F)</label>
+    <div id="memberNote" class="warn"></div>
+  </section>
 </div>
 <div id="studio" hidden>
   <section id="ask_offer" hidden>
@@ -37359,8 +37598,8 @@ function render(s) {
   $('askLabel').textContent = s.step === 'password' ? '\u0631\u0645\u0632 \u062A\u0623\u06CC\u06CC\u062F \u062F\u0648 \u0645\u0631\u062D\u0644\u0647\u200C\u0627\u06CC \u062A\u0644\u06AF\u0631\u0627\u0645' : '\u06A9\u062F\u06CC \u06A9\u0647 \u062F\u0631 \u062A\u0644\u06AF\u0631\u0627\u0645 \u0628\u0631\u0627\u06CC\u062A\u0627\u0646 \u0622\u0645\u062F';
   $('value').type = s.step === 'password' ? 'password' : 'text';
   $('tabs').hidden = s.step !== 'ready';
-  for (const t of ['main', 'pay', 'studio', 'upd']) $(t).hidden = s.step !== 'ready' || tab !== t;
-  renderExtra(s); renderPay(s); $('logout').hidden = s.step !== 'ready';
+  for (const t of ['main', 'pay', 'rep', 'studio', 'upd']) $(t).hidden = s.step !== 'ready' || tab !== t;
+  renderExtra(s); renderPay(s); renderReport(s); $('logout').hidden = s.step !== 'ready';
   if (s.step === 'ready' && !filled) { $('usernames').value = s.form.usernames; $('message').value = s.form.message; $('days').value = s.form.days ?? 20; filled = true; }
   for (const b of document.querySelectorAll('button')) b.disabled = s.busy && b.id !== 'exit';
   const sig = JSON.stringify(s.results);
@@ -37418,7 +37657,7 @@ $('copy').onclick = () => navigator.clipboard.writeText($('names').textContent.s
 $('deep').onclick = () => call('deep', {});
 $('send').onclick = () => {
   const ids = [...document.querySelectorAll('#rows input:checked')].map((b) => Number(b.value));
-  if (ids.length && confirm('\u0628\u0631\u0627\u06CC ' + ids.length + ' \u0645\u0648\u0631\u062F \u067E\u06CC\u0627\u0645 \u0632\u06CC\u0631 \u0627\u0631\u0633\u0627\u0644 \u0634\u0648\u062F\u061F\\n\\n' + $('message').value)) call('send', { ids, message: $('message').value, when: $('when').value ? new Date($('when').value).getTime() : 0 });
+  if (ids.length && confirm('\u0628\u0631\u0627\u06CC ' + ids.length + ' \u0645\u0648\u0631\u062F \u067E\u06CC\u0627\u0645 \u0632\u06CC\u0631 \u0627\u0631\u0633\u0627\u0644 \u0634\u0648\u062F\u061F\\n\\n' + $('message').value)) call('send', { ids, message: $('message').value, label: (PRESETS.find((p) => p[1] === $('message').value) || ['\u0645\u062A\u0646 \u0648\u06CC\u0631\u0627\u06CC\u0634\u200C\u0634\u062F\u0647: ' + $('message').value.replace(/\\s+/g, ' ').slice(0, 30)])[0], when: $('when').value ? new Date($('when').value).getTime() : 0 });
 };
 $('logout').onclick = () => { if (confirm('\u0627\u0632 \u0627\u06A9\u0627\u0646\u062A \u062E\u0627\u0631\u062C \u0634\u0648\u06CC\u062F\u061F')) { filled = false; call('logout', {}); } };
 $('exit').onclick = async () => { await call('exit', {}); closed = true; document.body.textContent = '\u0628\u0631\u0646\u0627\u0645\u0647 \u0628\u0633\u062A\u0647 \u0634\u062F. \u0645\u06CC\u200C\u062A\u0648\u0627\u0646\u06CC\u062F \u0627\u06CC\u0646 \u0635\u0641\u062D\u0647 \u0631\u0627 \u0628\u0628\u0646\u062F\u06CC\u062F.'; };
@@ -37486,6 +37725,60 @@ $('paySend').onclick = () => {
   if (confirm('\u0628\u0631\u0627\u06CC ' + rows.length + ' \u0646\u0641\u0631 \u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A \u0632\u06CC\u0631 \u0627\u0631\u0633\u0627\u0644 \u0634\u0648\u062F\u061F\\n' + card.textContent + '\\n\\n' + $('payText').value))
     call('pay', { rows, card: card.value, message: $('payText').value, when: $('payWhen').value ? new Date($('payWhen').value).getTime() : 0 });
 };
+let repSig = '', followSig = '', channelFilled = false;
+const toman = (n) => n.toLocaleString('fa-IR') + ' \u062A\u0648\u0645\u0627\u0646';
+const faDate = (t) => new Date(t).toLocaleDateString('fa-IR');
+function line(box, text, buttons = []) {
+  const d = document.createElement('div'), t = document.createElement('span'); t.textContent = text + ' '; d.append(t);
+  for (const [label, fn] of buttons) { const b = document.createElement('button'); b.className = 'gray'; b.textContent = label; b.style.marginLeft = '4px'; b.onclick = fn; d.append(b); }
+  box.append(d);
+}
+function renderReport(s) {
+  const month = (t) => new Date(t).toLocaleDateString('fa-IR-u-ca-persian', { year: 'numeric', month: 'long' });
+  const sig = JSON.stringify([s.sales, s.pending, s.stats, faDate(Date.now()), s.busy]);
+  if (sig !== repSig && s.stats) {
+    repSig = sig;
+    const sum = (list) => toman(list.reduce((a, x) => a + x.amount, 0)) + ' (' + list.length.toLocaleString('fa-IR') + ' \u0641\u0631\u0648\u0634)';
+    $('totals').textContent = '';
+    line($('totals'), '\u0627\u0645\u0631\u0648\u0632: ' + sum(s.sales.filter((x) => faDate(x.t) === faDate(Date.now()))));
+    line($('totals'), month(Date.now()) + ': ' + sum(s.sales.filter((x) => month(x.t) === month(Date.now()))));
+    line($('totals'), '\u0627\u0632 \u0627\u0648\u0644: ' + sum(s.sales));
+    $('conversion').textContent = '\u06F3\u06F0 \u0631\u0648\u0632 \u0627\u062E\u06CC\u0631: \u0627\u0632 ' + s.stats.sent.toLocaleString('fa-IR') + ' \u06CC\u0627\u062F\u0622\u0648\u0631\u06CC\u060C ' + s.stats.paid.toLocaleString('fa-IR') + ' \u0645\u0648\u0631\u062F \u067E\u0631\u062F\u0627\u062E\u062A \u0634\u062F.';
+    $('labelRows').textContent = '';
+    for (const r of s.stats.labels) {
+      const tr = document.createElement('tr'); cell(tr, r.label); cell(tr, r.paid.toLocaleString('fa-IR') + ' \u0627\u0632 ' + r.sent.toLocaleString('fa-IR'));
+      cell(tr, Math.round(r.paid / r.sent * 100).toLocaleString('fa-IR') + '\u066A'); $('labelRows').append(tr);
+    }
+    $('pendingRows').textContent = '';
+    for (const p of s.pending) line($('pendingRows'), p.name + ' (' + (p.username || '\u2014') + ') \u2014 ' + toman(p.amount) + ' \u2014 ' + faDate(p.t), [
+      ['\u067E\u0631\u062F\u0627\u062E\u062A \u0634\u062F \u2705', () => { if (confirm('\u0648\u0627\u0631\u06CC\u0632 ' + toman(p.amount) + ' \u0631\u0627 \u062F\u0631 \u062D\u0633\u0627\u0628 \u062F\u06CC\u062F\u0647\u200C\u0627\u06CC\u062F\u061F')) call('paid', { id: p.id }); }],
+      ['\u062D\u0630\u0641', () => { if (confirm('\u0627\u0632 \u0644\u06CC\u0633\u062A \u0645\u0646\u062A\u0638\u0631\u0647\u0627 \u062D\u0630\u0641 \u0634\u0648\u062F\u061F')) call('dropPending', { id: p.id }); }]]);
+    if (!s.pending.length) line($('pendingRows'), '\u0645\u0648\u0631\u062F\u06CC \u0646\u06CC\u0633\u062A.');
+    $('saleRows').textContent = '';
+    for (const x of s.sales.slice(-30).reverse()) line($('saleRows'), faDate(x.t) + ' \u2014 ' + (x.username || x.name) + ' \u2014 ' + toman(x.amount),
+      [['\u062D\u0630\u0641', () => { if (confirm('\u0627\u06CC\u0646 \u0641\u0631\u0648\u0634 \u062D\u0630\u0641 \u0634\u0648\u062F\u061F')) call('delSale', { id: x.id }); }]]);
+  }
+  const fs = JSON.stringify(s.followups);
+  if (fs !== followSig) {
+    followSig = fs; $('followRows').textContent = '';
+    for (const f of s.followups) {
+      const l = document.createElement('label'), box = document.createElement('input'); box.type = 'checkbox'; box.value = f.id; box.checked = true;
+      l.append(box, ' ' + f.username + ' \u2014 ' + f.name + ' (' + faDate(f.t) + ')'); $('followRows').append(l);
+    }
+  }
+  $('followSend').hidden = !s.followups.length;
+  $('followReport').textContent = ''; for (const x of s.followReport) line($('followReport'), x);
+  $('memberNote').textContent = s.memberNote;
+  if (s.step === 'ready' && !channelFilled) { channelFilled = true; $('channelName').value = s.form.channel || 'Nayvpn0'; $('memberCheck').checked = s.form.memberCheck !== false; }
+}
+$('followText').value = '\u0633\u0644\u0627\u0645\u060C \u0648\u0642\u062A\u062A\u0648\u0646 \u0628\u062E\u06CC\u0631 \u{1F331}\\n\u062F\u0631\u0628\u0627\u0631\u0647 \u062A\u0645\u062F\u06CC\u062F {username} \u067E\u06CC\u0627\u0645 \u062F\u0627\u062F\u0647 \u0628\u0648\u062F\u0645. \u0627\u06AF\u0647 \u062E\u0648\u0627\u0633\u062A\u06CC\u062F\u060C \u06CC\u0647 \xAB\u0628\u0644\u0647\xBB \u0628\u0641\u0631\u0633\u062A\u06CC\u062F.\\n\u0627\u06AF\u0647 \u0647\u0645 \u0641\u0639\u0644\u0627 \u0646\u0645\u06CC\u200C\u062E\u0648\u0627\u06CC\u062F\u060C \u0627\u0635\u0644\u0627 \u0645\u0634\u06A9\u0644\u06CC \u0646\u06CC\u0633\u062A \u{1F64F}';
+$('addSale').onclick = () => { call('addSale', { username: $('saleUser').value, amount: $('saleAmount').value }); $('saleUser').value = ''; $('saleAmount').value = ''; };
+$('followFind').onclick = () => { followSig = ''; call('followups', {}); };
+$('followSend').onclick = () => {
+  const ids = [...document.querySelectorAll('#followRows input:checked')].map((b) => Number(b.value));
+  if (ids.length && confirm('\u0628\u0631\u0627\u06CC ' + ids.length + ' \u0646\u0641\u0631 \u067E\u06CC\u06AF\u06CC\u0631\u06CC \u0627\u0631\u0633\u0627\u0644 \u0634\u0648\u062F\u061F\\n\\n' + $('followText').value)) call('followSend', { ids, message: $('followText').value });
+};
+$('channelName').onchange = $('memberCheck').onchange = () => call('channel', { channel: $('channelName').value, memberCheck: $('memberCheck').checked });
 /*STUDIO*/
 call('state');
 </script></body></html>
@@ -37529,7 +37822,7 @@ var studio = require_studio();
 var fonts = require_fonts();
 var extract = require_extract();
 var html = page.replace("/*STUDIO*/", () => studio).replace("/*FONTS*/", () => fonts).replace("/*EXTRACT*/", () => extract);
-var VERSION = 9;
+var VERSION = 10;
 function makeClient(cfg, session) {
   const options = { connectionRetries: 3, floodSleepThreshold: 60, baseLogger: new Logger(LogLevel.NONE) };
   if (cfg.proxyHost && cfg.proxyPort) options.proxy = { ip: cfg.proxyHost, port: cfg.proxyPort, socksType: 5 };
