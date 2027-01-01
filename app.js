@@ -36479,47 +36479,70 @@ var require_pay = __commonJS({
       return /(^|\s)(بله|بلی|آره|اره|آری|اوکی|اوک|باشه|باش|حتما|yes|ok|okay|تمدید کن\S*|بزن\S*|میخوام|میخام|می خوام)(\s|$)/i.test(t) || /^\s*(👍|✅)/u.test(t);
     }
     var hasCard = (text) => /\d{16}/.test(latin(text).replace(/[\s-]/g, ""));
-    async function findReplies({ client, isCustomer, label, myId, names, progress, days = 7 }) {
+    var has = (text, u) => new RegExp(`(?<![A-Za-z0-9_])${u.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_])`, "i").test(text || "");
+    async function findQueue({ client, isCustomer, label, myId, names, watch, progress, quiet, cache, days = 7 }) {
       const found = [];
       const since = Date.now() / 1e3 - days * 86400;
       let n = 0;
-      for await (const dialog of client.iterDialogs({})) {
+      for await (const dialog of client.iterDialogs(quiet ? { limit: 100 } : {})) {
         const chat = dialog.entity;
         if (!isCustomer(chat, myId)) continue;
-        if (dialog.date && dialog.date < since) continue;
-        progress(`\u0628\u0631\u0631\u0633\u06CC \u062C\u0648\u0627\u0628\u200C\u0647\u0627: ${++n} \u0686\u062A`);
+        const id = String(chat.id);
+        const mine = watch.filter((w) => w.chatId === id);
+        if (quiet && !mine.length) continue;
+        if (!mine.length && dialog.date && dialog.date < since) continue;
+        const stamp = dialog.message && `${dialog.message.id}|${mine.map((w) => w.t).join()}`;
+        if (quiet && stamp && cache.get(id) && cache.get(id).stamp === stamp) {
+          found.push(...cache.get(id).rows);
+          continue;
+        }
+        if (!quiet) progress(`\u0628\u0631\u0631\u0633\u06CC \u062C\u0648\u0627\u0628\u200C\u0647\u0627: ${++n} \u0686\u062A`);
+        const from = mine.length ? Math.min(...mine.map((w) => w.t)) / 1e3 - 300 : since;
         const answers = [];
         let reminder = null;
         let paid = false;
         for await (const msg of client.iterMessages(chat, { limit: 20 })) {
-          if (msg.date < since) break;
+          if (msg.date < from) break;
           if (!msg.out) {
             answers.push(msg);
             continue;
           }
-          if (hasCard(msg.message)) paid = true;
+          if (hasCard(msg.message)) {
+            paid = true;
+            break;
+          }
           if (msg.replyTo && /تمدید/.test(msg.message || "")) {
             reminder = msg;
             break;
           }
         }
-        if (!reminder || !answers.length || paid) continue;
-        const yes = answers.find((a) => saysYes(a.message));
-        const answer = yes || answers[answers.length - 1];
-        const username = names.find((u) => new RegExp(`(?<![A-Za-z0-9_])${u.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![A-Za-z0-9_])`, "i").test(reminder.message)) || "";
-        found.push({
-          chat,
-          replyId: answer.id,
-          name: label(chat),
-          username,
-          yes: !!yes,
-          date: answer.date,
-          text: (answer.message || "(\u0639\u06A9\u0633 \u06CC\u0627 \u0641\u0627\u06CC\u0644)").slice(0, 100)
-        });
+        const rows = [];
+        if (!paid && (mine.length || reminder && answers.length)) {
+          const yes = answers.find((a) => saysYes(a.message));
+          const answer = yes || answers[0];
+          let list = mine;
+          if (!list.length) list = [{ username: names.find((u) => has(reminder.message, u)) || "" }];
+          for (const w of list) {
+            rows.push({
+              key: `${id}|${w.username || ""}`,
+              chat,
+              chatId: id,
+              name: label(chat),
+              username: w.username || "",
+              replyId: answer && answer.id,
+              yes: !!yes,
+              answered: !!answer,
+              date: answer ? answer.date : Math.floor(w.t / 1e3),
+              text: answer ? (answer.message || "(\u0639\u06A9\u0633 \u06CC\u0627 \u0641\u0627\u06CC\u0644)").slice(0, 100) : "\u0647\u0646\u0648\u0632 \u062C\u0648\u0627\u0628 \u0646\u062F\u0627\u062F\u0647"
+            });
+          }
+        }
+        if (stamp) cache.set(id, { stamp, rows });
+        found.push(...rows);
       }
-      return found;
+      return found.sort((a, b) => b.yes - a.yes || b.answered - a.answered || b.date - a.date);
     }
-    module2.exports = { latin, validCard, saysYes, hasCard, findReplies };
+    module2.exports = { latin, validCard, saysYes, hasCard, findQueue };
   }
 });
 
@@ -36621,7 +36644,8 @@ var require_app = __commonJS({
       version = 1,
       get = updater.download,
       onRestart,
-      defaultRepo = ""
+      defaultRepo = "",
+      every = 6e4
     }) {
       fs2.mkdirSync(dataDir2, { recursive: true });
       const file = (n) => path2.join(dataDir2, n);
@@ -36914,21 +36938,65 @@ var require_app = __commonJS({
         await markRecent();
         publish(all);
       }
+      function watchList() {
+        const now = Date.now();
+        const map = /* @__PURE__ */ new Map();
+        const done = (w) => [...book.pending, ...book.sales].some((x) => x.t >= w.t && (w.chatId && x.chatId === w.chatId || w.username && x.username === w.username) && (!w.username || !x.username || x.username === w.username));
+        for (const r of book.reminders) {
+          if (r.t <= now && now - r.t < 7 * DAY) map.set(r.chatId + "|" + r.username, r);
+        }
+        return [...map.values()].filter((w) => !done(w));
+      }
+      const cache = /* @__PURE__ */ new Map();
+      let checking = false;
+      let restUntil = 0;
+      const show = (list) => {
+        answers = list;
+        state.replies = list.map((a) => ({
+          id: a.key,
+          name: a.name,
+          username: a.username,
+          yes: a.yes,
+          answered: a.answered,
+          date: a.date,
+          text: a.text
+        }));
+      };
+      const queue = (quiet) => pay.findQueue({
+        client,
+        isCustomer,
+        label,
+        myId,
+        names: Object.keys(history),
+        watch: watchList(),
+        quiet,
+        cache,
+        progress: (t) => {
+          state.progress = t;
+        }
+      });
       async function loadReplies() {
-        state.replies = [];
         state.payReport = [];
-        answers = await pay.findReplies({
-          client,
-          isCustomer,
-          label,
-          myId,
-          names: Object.keys(history),
-          progress: (t) => {
-            state.progress = t;
+        cache.clear();
+        show(await queue(false));
+        if (!answers.length) state.payReport = ["\u06A9\u0633\u06CC \u062F\u0631 \u0644\u06CC\u0633\u062A \u0646\u06CC\u0633\u062A (\u06F7 \u0631\u0648\u0632 \u0627\u062E\u06CC\u0631)."];
+      }
+      async function autoCheck() {
+        if (checking || state.busy || state.step !== "ready" || Date.now() < restUntil) return;
+        if (!watchList().length) return;
+        checking = true;
+        try {
+          const list = await queue(true);
+          if (!state.busy) {
+            const keys = new Set(list.map((a) => a.key));
+            const chats = new Set(watchList().map((w) => w.chatId));
+            show([...list, ...answers.filter((a) => !keys.has(a.key) && !chats.has(a.chatId) && !a.done)]);
+            state.checkedAt = Date.now();
           }
-        });
-        state.replies = answers.map((a, id) => ({ id, name: a.name, username: a.username, yes: a.yes, date: a.date, text: a.text }));
-        if (!answers.length) state.payReport = ["\u062C\u0648\u0627\u0628 \u062A\u0627\u0632\u0647\u200C\u0627\u06CC \u0628\u0647 \u067E\u06CC\u0627\u0645 \u062A\u0645\u062F\u06CC\u062F \u067E\u06CC\u062F\u0627 \u0646\u0634\u062F (\u06F7 \u0631\u0648\u0632 \u0627\u062E\u06CC\u0631)."];
+        } catch (e) {
+          restUntil = Date.now() + (e.seconds || 120) * 1e3;
+        }
+        checking = false;
       }
       async function sendPayments(rows, message, card, when) {
         state.payReport = [];
@@ -36954,6 +37022,8 @@ var require_app = __commonJS({
               schedule: when ? when + i * 20 : void 0
             });
             a.done = true;
+            cache.delete(a.chatId);
+            state.replies = state.replies.filter((r) => r.id !== a.key);
             const chatId = String(a.chat.id);
             book.pending = book.pending.filter((p) => !(p.chatId === chatId && p.username === a.username));
             book.pending.push({ id: Date.now().toString(36) + i, t: Date.now(), chatId, username: a.username, name: a.name, amount });
@@ -37174,7 +37244,7 @@ var require_app = __commonJS({
           if (state.busy || state.step !== "ready") return;
           const card = state.cards.find((c) => c.number === String(b.card));
           const message = String(b.message || "").trim();
-          const rows = (b.rows || []).map((r) => ({ a: answers[r.id], amount: Number(pay.latin(r.amount).replace(/[^0-9]/g, "")) })).filter((r) => r.a);
+          const rows = (b.rows || []).map((r) => ({ a: answers.find((a) => a.key === r.id), amount: Number(pay.latin(r.amount).replace(/[^0-9]/g, "")) })).filter((r) => r.a);
           if (!card) {
             state.error = "\u06CC\u06A9 \u06A9\u0627\u0631\u062A \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F.";
             return;
@@ -37249,6 +37319,7 @@ var require_app = __commonJS({
             state.busy = true;
             setTimeout(async () => {
               clearInterval(timer);
+              clearInterval(watcher);
               try {
                 if (client) await client.destroy();
               } catch {
@@ -37396,6 +37467,8 @@ var require_app = __commonJS({
       checkUpdate();
       const timer = setInterval(checkUpdate, 30 * 60 * 1e3);
       timer.unref();
+      const watcher = setInterval(autoCheck, every);
+      watcher.unref();
       return { server, state };
     }
     module2.exports = { createApp: createApp2, contains };
@@ -37478,10 +37551,11 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
     <label>\u0645\u0628\u0644\u063A \u067E\u06CC\u0634\u200C\u0641\u0631\u0636 (\u062A\u0648\u0645\u0627\u0646)</label><input id="amount" class="ltr" inputmode="numeric" style="width:180px">
     <div id="amounts"></div>
     <label>\u0632\u0645\u0627\u0646 \u0627\u0631\u0633\u0627\u0644 (\u062E\u0627\u0644\u06CC = \u0647\u0645\u06CC\u0646 \u0627\u0644\u0627\u0646)</label><input id="payWhen" type="datetime-local" class="ltr" style="width:260px"><br>
-    <button id="replies">\u06F1. \u067E\u06CC\u062F\u0627 \u06A9\u0631\u062F\u0646 \u062C\u0648\u0627\u0628\u200C\u0647\u0627</button>
+    <div class="warn">\u062A\u0627 \u0648\u0642\u062A\u06CC \u0628\u0631\u0646\u0627\u0645\u0647 \u0628\u0627\u0632 \u0627\u0633\u062A\u060C \u062C\u0648\u0627\u0628\u200C\u0647\u0627 \u0647\u0631 \u06CC\u06A9 \u062F\u0642\u06CC\u0642\u0647 \u062E\u0648\u062F\u06A9\u0627\u0631 \u0628\u0631\u0631\u0633\u06CC \u0645\u06CC\u200C\u0634\u0648\u0646\u062F. \u0686\u06CC\u0632\u06CC \u0628\u062F\u0648\u0646 \u062A\u0623\u06CC\u06CC\u062F \u0634\u0645\u0627 \u0627\u0631\u0633\u0627\u0644 \u0646\u0645\u06CC\u200C\u0634\u0648\u062F.</div>
+    <button id="replies">\u06F1. \u0628\u0647\u200C\u0631\u0648\u0632 \u06A9\u0631\u062F\u0646 \u0644\u06CC\u0633\u062A \u0648 \u062C\u0648\u0627\u0628\u200C\u0647\u0627</button>
   </section>
   <section id="replyBox" hidden>
-    <table><thead><tr><th></th><th>\u0645\u0634\u062A\u0631\u06CC</th><th>\u062C\u0648\u0627\u0628\u0634</th><th>\u0645\u0628\u0644\u063A</th></tr></thead><tbody id="replyRows"></tbody></table>
+    <table><thead><tr><th></th><th>\u0645\u0634\u062A\u0631\u06CC</th><th>\u0648\u0636\u0639\u06CC\u062A / \u062C\u0648\u0627\u0628</th><th>\u0645\u0628\u0644\u063A</th></tr></thead><tbody id="replyRows"></tbody></table>
     <button id="paySend">\u06F2. \u0627\u0631\u0633\u0627\u0644 \u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A \u0648 \u0645\u0628\u0644\u063A</button>
   </section>
   <section id="payReport" hidden></section>
@@ -37700,16 +37774,23 @@ function renderPay(s) {
   }
   const rs = JSON.stringify(s.replies);
   if (rs !== replySig) {
-    replySig = rs; $('replyRows').textContent = '';
+    replySig = rs;
+    // Keep what was ticked or typed when the list refreshes by itself.
+    const old = new Map([...document.querySelectorAll('#replyRows tr')].map((tr) => [tr.dataset.key,
+      { checked: tr.querySelector('input[type=checkbox]').checked, amount: tr.querySelector('input.amt').value, status: tr.dataset.status }]));
+    $('replyRows').textContent = '';
     for (const r of s.replies) {
-      const tr = document.createElement('tr');
-      const box = document.createElement('input'); box.type = 'checkbox'; box.value = r.id; box.checked = r.yes; cell(tr, box);
+      const tr = document.createElement('tr'), was = old.get(r.id);
+      tr.dataset.key = r.id; tr.dataset.status = r.yes + r.text;
+      const box = document.createElement('input'); box.type = 'checkbox'; box.value = r.id;
+      box.checked = was && was.status === tr.dataset.status ? was.checked : r.yes; cell(tr, box);
       cell(tr, r.name + (r.username ? ' (' + r.username + ')' : ''));
-      cell(tr, (r.yes ? '\u2705 ' : '\u2754 ') + r.text).dir = 'auto';
-      const amt = document.createElement('input'); amt.className = 'ltr amt'; amt.value = $('amount').value; amt.style.width = '120px'; cell(tr, amt);
+      cell(tr, (r.yes ? '\u2705 ' : r.answered ? '\u2754 ' : '\u23F3 ') + r.text).dir = 'auto';
+      const amt = document.createElement('input'); amt.className = 'ltr amt'; amt.value = was ? was.amount : $('amount').value; amt.style.width = '120px'; cell(tr, amt);
       $('replyRows').append(tr);
     }
   }
+  announce(s);
   $('replyBox').hidden = !s.replies.length;
   $('payReport').hidden = !s.payReport.length; $('payReport').textContent = '';
   for (const line of s.payReport) { const d = document.createElement('div'); d.textContent = line; $('payReport').append(d); }
@@ -37719,12 +37800,30 @@ $('delCard').onclick = () => { if ($('card').value && confirm('\u0627\u06CC\u064
 $('replies').onclick = () => { replySig = ''; call('replies', {}); };
 $('paySend').onclick = () => {
   const rows = [...document.querySelectorAll('#replyRows tr')].filter((tr) => tr.querySelector('input[type=checkbox]').checked)
-    .map((tr) => ({ id: Number(tr.querySelector('input[type=checkbox]').value), amount: tr.querySelector('input.amt').value }));
+    .map((tr) => ({ id: tr.dataset.key, amount: tr.querySelector('input.amt').value }));
   const card = $('card').selectedOptions[0];
   if (!rows.length || !card) return alert('\u0645\u0634\u062A\u0631\u06CC \u0648 \u06A9\u0627\u0631\u062A \u0631\u0627 \u0627\u0646\u062A\u062E\u0627\u0628 \u06A9\u0646\u06CC\u062F.');
-  if (confirm('\u0628\u0631\u0627\u06CC ' + rows.length + ' \u0646\u0641\u0631 \u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A \u0632\u06CC\u0631 \u0627\u0631\u0633\u0627\u0644 \u0634\u0648\u062F\u061F\\n' + card.textContent + '\\n\\n' + $('payText').value))
+  const silent = rows.filter((r) => (last.replies.find((x) => x.id === r.id) || {}).answered === false).length;
+  if (confirm((silent ? '\u26A0\uFE0F ' + silent + ' \u0646\u0641\u0631 \u0627\u0632 \u0627\u0646\u062A\u062E\u0627\u0628\u200C\u0634\u062F\u0647\u200C\u0647\u0627 \u0647\u0646\u0648\u0632 \u062C\u0648\u0627\u0628 \u0646\u062F\u0627\u062F\u0647\u200C\u0627\u0646\u062F.\\n\\n' : '') + '\u0628\u0631\u0627\u06CC ' + rows.length + ' \u0646\u0641\u0631 \u0634\u0645\u0627\u0631\u0647 \u06A9\u0627\u0631\u062A \u0632\u06CC\u0631 \u0627\u0631\u0633\u0627\u0644 \u0634\u0648\u062F\u061F\\n' + card.textContent + '\\n\\n' + $('payText').value))
     call('pay', { rows, card: card.value, message: $('payText').value, when: $('payWhen').value ? new Date($('payWhen').value).getTime() : 0 });
 };
+let heard = null;
+function announce(s) {
+  if (s.step !== 'ready') return;
+  const now = s.replies.filter((r) => r.answered);
+  const keys = now.map((r) => r.id + r.date);
+  const fresh = heard ? now.filter((r) => !heard.has(r.id + r.date)) : now;
+  heard = new Set([...(heard || []), ...keys]);
+  const count = now.length ? ' \u{1F534} ' + now.length.toLocaleString('fa-IR') : '';
+  document.querySelector('[data-tab=pay]').textContent = '\u062C\u0648\u0627\u0628\u200C\u0647\u0627 \u0648 \u067E\u0631\u062F\u0627\u062E\u062A' + count;
+  document.title = '\u06CC\u0627\u062F\u0622\u0648\u0631 \u062A\u0645\u062F\u06CC\u062F' + count;
+  if (!fresh.length) return;
+  try {
+    const a = new AudioContext(), o = a.createOscillator(); o.frequency.value = 880; o.connect(a.destination); o.start(); o.stop(a.currentTime + 0.2);
+  } catch {}
+  if (window.Notification && Notification.permission === 'granted') new Notification('\u062C\u0648\u0627\u0628 \u062C\u062F\u06CC\u062F', { body: fresh.map((r) => r.name + ': ' + r.text).join('\\n') });
+}
+document.addEventListener('click', () => { if (window.Notification && Notification.permission === 'default') Notification.requestPermission(); }, { once: true });
 let repSig = '', followSig = '', channelFilled = false;
 const toman = (n) => n.toLocaleString('fa-IR') + ' \u062A\u0648\u0645\u0627\u0646';
 const faDate = (t) => new Date(t).toLocaleDateString('fa-IR');
@@ -37822,7 +37921,7 @@ var studio = require_studio();
 var fonts = require_fonts();
 var extract = require_extract();
 var html = page.replace("/*STUDIO*/", () => studio).replace("/*FONTS*/", () => fonts).replace("/*EXTRACT*/", () => extract);
-var VERSION = 10;
+var VERSION = 11;
 function makeClient(cfg, session) {
   const options = { connectionRetries: 3, floodSleepThreshold: 60, baseLogger: new Logger(LogLevel.NONE) };
   if (cfg.proxyHost && cfg.proxyPort) options.proxy = { ip: cfg.proxyHost, port: cfg.proxyPort, socksType: 5 };
