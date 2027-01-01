@@ -36589,6 +36589,79 @@ var require_ledger = __commonJS({
   }
 });
 
+// net.js
+var require_net2 = __commonJS({
+  "net.js"(exports2, module2) {
+    "use strict";
+    var IODA = "https://api.ioda.inetintel.cc.gatech.edu/v2/";
+    var COUNTRIES = [["IR", "\u0627\u06CC\u0631\u0627\u0646"], ["TR", "\u062A\u0631\u06A9\u06CC\u0647"], ["IQ", "\u0639\u0631\u0627\u0642"], ["AE", "\u0627\u0645\u0627\u0631\u0627\u062A"], ["AM", "\u0627\u0631\u0645\u0646\u0633\u062A\u0627\u0646"], ["AZ", "\u0622\u0630\u0631\u0628\u0627\u06CC\u062C\u0627\u0646"], ["AF", "\u0627\u0641\u063A\u0627\u0646\u0633\u062A\u0627\u0646"], ["PK", "\u067E\u0627\u06A9\u0633\u062A\u0627\u0646"]];
+    var SOURCES = { "ping-slash24": "\u067E\u0627\u0633\u062E\u200C\u062F\u0647\u06CC \u0634\u0628\u06A9\u0647\u200C\u0647\u0627", bgp: "\u0645\u0633\u06CC\u0631\u0647\u0627\u06CC \u0628\u06CC\u0646\u200C\u0627\u0644\u0645\u0644\u0644\u06CC (BGP)", gtr: "\u062A\u0631\u0627\u0641\u06CC\u06A9 \u0628\u0647 \u0633\u0645\u062A \u06AF\u0648\u06AF\u0644", "merit-nt": "\u062A\u0631\u0627\u0641\u06CC\u06A9 \u067E\u0633\u200C\u0632\u0645\u06CC\u0646\u0647" };
+    var PROVIDERS = [
+      ["Cloudflare", "https://www.cloudflarestatus.com"],
+      ["Vercel", "https://www.vercel-status.com"],
+      ["DigitalOcean", "https://status.digitalocean.com"],
+      ["Linode", "https://status.linode.com"]
+    ];
+    var median = (a) => {
+      const s = [...a].sort((x, y) => x - y);
+      return s.length ? s[Math.floor(s.length / 2)] : 0;
+    };
+    function compare(series) {
+      const points = (series.values || []).map((v, i) => [series.from + i * series.step, v]).filter((p) => typeof p[1] === "number");
+      if (points.length < 10) return null;
+      const end = points[points.length - 1][0];
+      const now = points.filter((p) => end - p[0] < 3600).map((p) => p[1]);
+      const before = points.filter((p) => {
+        const age = end - p[0];
+        const d = age % 86400;
+        return age > 72e3 && (d < 3600 || d > 82800);
+      }).map((p) => p[1]);
+      const base = median(before);
+      if (!base || !now.length) return null;
+      return { percent: Math.round(median(now) / base * 100), at: end * 1e3 };
+    }
+    function summarize(json) {
+      const all = [].concat(json.data || json).flat(3).filter((s) => s && s.datasource && s.values);
+      const out = [];
+      for (const [key, label] of Object.entries(SOURCES)) {
+        const series = all.find((s) => s.datasource === key && compare(s));
+        if (series) out.push({ key, label, ...compare(series) });
+      }
+      return out;
+    }
+    function level(signals) {
+      const main = signals.filter((s) => s.key !== "merit-nt");
+      if (!main.length) return "unknown";
+      const worst = Math.min(...main.map((s) => s.percent));
+      return worst < 60 ? "severe" : worst < 85 ? "partial" : "normal";
+    }
+    async function check({ get, proxy, progress, now = Date.now() }) {
+      const until = Math.floor(now / 1e3);
+      const json = async (url) => JSON.parse((await get(url, proxy)).toString("utf8"));
+      progress("\u0628\u0631\u0631\u0633\u06CC \u0627\u06CC\u0646\u062A\u0631\u0646\u062A \u0627\u06CC\u0631\u0627\u0646 \u0648 \u0645\u0646\u0637\u0642\u0647");
+      const countries = await Promise.all(COUNTRIES.map(async ([code, name]) => {
+        try {
+          const signals = summarize(await json(`${IODA}signals/raw/country/${code}?from=${until - 7 * 86400}&until=${until}`));
+          return { code, name, signals, level: level(signals) };
+        } catch (e) {
+          return { code, name, signals: [], level: "unknown", error: e.message };
+        }
+      }));
+      progress("\u0628\u0631\u0631\u0633\u06CC \u0648\u0636\u0639\u06CC\u062A \u062A\u0623\u0645\u06CC\u0646\u200C\u06A9\u0646\u0646\u062F\u0647\u200C\u0647\u0627\u06CC \u0633\u0631\u0648\u0631");
+      const providers = await Promise.all(PROVIDERS.map(async ([name, url]) => {
+        try {
+          const s = await json(url + "/api/v2/summary.json");
+          return { name, url, indicator: s.status.indicator, text: s.status.description, incidents: (s.incidents || []).map((i) => i.name).slice(0, 3) };
+        } catch (e) {
+          return { name, url, indicator: "unknown", text: "\u062E\u0648\u0627\u0646\u062F\u0647 \u0646\u0634\u062F", incidents: [] };
+        }
+      }));
+      return { at: now, countries, providers };
+    }
+    module2.exports = { check, summarize, level, compare };
+  }
+});
+
 // app.js
 var require_app = __commonJS({
   "app.js"(exports2, module2) {
@@ -36599,6 +36672,7 @@ var require_app = __commonJS({
     var updater = require_update();
     var pay = require_pay();
     var ledger = require_ledger();
+    var net = require_net2();
     var { Api } = require_telegram();
     var { CustomFile } = require_uploads();
     var sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -36708,7 +36782,7 @@ var require_app = __commonJS({
       const book = { reminders: [], sales: [], pending: [], ...load("ledger.json", {}) };
       let followups = [];
       let members = /* @__PURE__ */ new Map();
-      Object.assign(state, { sales: [], pending: [], stats: null, followups: [], followReport: [], memberNote: "" });
+      Object.assign(state, { sales: [], pending: [], stats: null, followups: [], followReport: [], memberNote: "", net: null, netProgress: "", announceNote: "" });
       const handle = () => state.form.channel || "Nayvpn0";
       function refresh() {
         state.sales = book.sales;
@@ -37378,6 +37452,32 @@ var require_app = __commonJS({
           }
           job(() => sendFollowups(list, message));
         },
+        netCheck() {
+          if (state.netProgress) return;
+          state.netProgress = "\u062F\u0631 \u062D\u0627\u0644 \u0628\u0631\u0631\u0633\u06CC...";
+          net.check({ get, proxy: proxy(), progress: (t) => {
+            state.netProgress = t;
+          } }).then((r) => {
+            state.net = r;
+          }).catch((e) => {
+            state.error = faError(e);
+          }).finally(() => {
+            state.netProgress = "";
+          });
+        },
+        announce(b) {
+          if (state.busy || state.step !== "ready") return;
+          const text = String(b.text || "").trim();
+          if (!text || text.length > 4096) {
+            state.error = "\u0645\u062A\u0646 \u0627\u0637\u0644\u0627\u0639\u06CC\u0647 \u062E\u0627\u0644\u06CC \u06CC\u0627 \u0628\u06CC\u0634 \u0627\u0632 \u062D\u062F \u0637\u0648\u0644\u0627\u0646\u06CC \u0627\u0633\u062A.";
+            return;
+          }
+          state.announceNote = "";
+          job(async () => {
+            await client.sendMessage(handle(), { message: text, parseMode: false });
+            state.announceNote = "\u0627\u0637\u0644\u0627\u0639\u06CC\u0647 \u062F\u0631 \u06A9\u0627\u0646\u0627\u0644 @" + handle() + " \u0645\u0646\u062A\u0634\u0631 \u0634\u062F \u2705";
+          });
+        },
         deep() {
           if (!state.busy && state.step === "ready") job(deepSearch);
         },
@@ -37509,7 +37609,7 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
 <section id="ask" hidden>
   <label id="askLabel"></label><input id="value" class="ltr"><button id="answer">\u062A\u0623\u06CC\u06CC\u062F</button>
 </section>
-<nav id="tabs" hidden><button data-tab="main">\u062A\u0645\u062F\u06CC\u062F \u0627\u06A9\u0627\u0646\u062A</button> <button data-tab="pay" class="gray">\u062C\u0648\u0627\u0628\u200C\u0647\u0627 \u0648 \u067E\u0631\u062F\u0627\u062E\u062A</button> <button data-tab="rep" class="gray">\u06AF\u0632\u0627\u0631\u0634 \u0648 \u067E\u06CC\u06AF\u06CC\u0631\u06CC</button> <button data-tab="studio" class="gray">\u062A\u0628\u0644\u06CC\u063A\u0627\u062A \u0648 \u062A\u062E\u0641\u06CC\u0641</button> <button data-tab="upd" class="gray">\u0622\u067E\u062F\u06CC\u062A</button></nav>
+<nav id="tabs" hidden><button data-tab="main">\u062A\u0645\u062F\u06CC\u062F \u0627\u06A9\u0627\u0646\u062A</button> <button data-tab="pay" class="gray">\u062C\u0648\u0627\u0628\u200C\u0647\u0627 \u0648 \u067E\u0631\u062F\u0627\u062E\u062A</button> <button data-tab="rep" class="gray">\u06AF\u0632\u0627\u0631\u0634 \u0648 \u067E\u06CC\u06AF\u06CC\u0631\u06CC</button> <button data-tab="studio" class="gray">\u062A\u0628\u0644\u06CC\u063A\u0627\u062A \u0648 \u062A\u062E\u0641\u06CC\u0641</button> <button data-tab="net" class="gray">\u0627\u062E\u062A\u0644\u0627\u0644\u0627\u062A</button> <button data-tab="upd" class="gray">\u0622\u067E\u062F\u06CC\u062A</button></nav>
 <div id="main" hidden>
   <section>
     <label>\u06CC\u0648\u0632\u0631\u0646\u06CC\u0645\u200C\u0647\u0627 (\u06CC\u0627 \u06A9\u0644 \u0645\u062A\u0646\u06CC \u06A9\u0647 \u06CC\u0648\u0632\u0631\u0646\u06CC\u0645\u200C\u0647\u0627 \u062F\u0627\u062E\u0644\u0634 \u0627\u0633\u062A)</label><div id="found_note" class="warn"></div><textarea id="usernames" class="ltr" rows="7"></textarea>
@@ -37640,6 +37740,29 @@ table{width:100%;border-collapse:collapse;font-size:14px}td,th{border-bottom:1px
     <div id="promoReport"></div>
   </section>
 </div>
+<div id="net" hidden>
+  <section>
+    <b>\u0648\u0636\u0639\u06CC\u062A \u0627\u06CC\u0646\u062A\u0631\u0646\u062A \u0627\u06CC\u0631\u0627\u0646 \u0648 \u0645\u0646\u0637\u0642\u0647</b> <button id="netCheck">\u0628\u0631\u0631\u0633\u06CC \u0627\u0644\u0627\u0646</button>
+    <div id="netProgress" class="warn"></div>
+    <div id="netVerdict" style="font-size:20px;font-weight:700"></div><div id="netTime"></div>
+    <div class="warn">\u0627\u06CC\u0646\u200C\u0647\u0627 \u0646\u0634\u0627\u0646\u0647\u200C\u0647\u0627\u06CC \u063A\u06CC\u0631\u0645\u0633\u062A\u0642\u06CC\u0645\u200C\u0627\u0646\u062F\u060C \u0646\u0647 \u0627\u0646\u062F\u0627\u0632\u0647\u200C\u06AF\u06CC\u0631\u06CC \u062F\u0642\u06CC\u0642 \u067E\u0647\u0646\u0627\u06CC \u0628\u0627\u0646\u062F. \u0647\u0631 \u062F\u0631\u0635\u062F\u060C \u0645\u0642\u0627\u06CC\u0633\u0647 \u06CC\u06A9 \u0633\u0627\u0639\u062A \u0622\u062E\u0631 \u062F\u0627\u062F\u0647 \u0628\u0627 \u0647\u0645\u06CC\u0646 \u0633\u0627\u0639\u062A \u062F\u0631 \u0631\u0648\u0632\u0647\u0627\u06CC \u0642\u0628\u0644 \u0627\u0633\u062A. \u0627\u062E\u062A\u0644\u0627\u0644 \u06CC\u06A9 \u0627\u067E\u0631\u0627\u062A\u0648\u0631 \u06CC\u0627 \u0641\u06CC\u0644\u062A\u0631 \u0634\u062F\u0646 \u06CC\u06A9 \u067E\u0631\u0648\u062A\u06A9\u0644 \u0645\u0645\u06A9\u0646 \u0627\u0633\u062A \u062F\u0631 \u0622\u0645\u0627\u0631 \u06A9\u0634\u0648\u0631\u06CC \u062F\u06CC\u062F\u0647 \u0646\u0634\u0648\u062F.</div>
+    <table><tbody id="netRows"></tbody></table>
+    <label>\u062A\u0623\u0645\u06CC\u0646\u200C\u06A9\u0646\u0646\u062F\u0647\u200C\u0647\u0627\u06CC \u0633\u0631\u0648\u0631</label><div id="provRows"></div>
+    <label>\u0645\u0646\u0627\u0628\u0639 \u0628\u0631\u0627\u06CC \u0628\u0631\u0631\u0633\u06CC \u062F\u0633\u062A\u06CC</label><div id="netLinks"></div>
+    <div id="teamBox" hidden><label>\u06AF\u0632\u0627\u0631\u0634 \u062F\u0627\u062E\u0644\u06CC \u062A\u06CC\u0645</label><textarea id="teamText" rows="8" dir="auto"></textarea><button id="copyTeam" class="gray">\u06A9\u067E\u06CC \u06AF\u0632\u0627\u0631\u0634 \u0628\u0631\u0627\u06CC \u062A\u06CC\u0645</button></div>
+  </section>
+  <section>
+    <b>\u0627\u0637\u0644\u0627\u0639\u06CC\u0647 \u0628\u0631\u0627\u06CC \u0645\u0634\u062A\u0631\u06CC\u0627\u0646</b><br>
+    <button id="makeChecking">\u062F\u0631 \u062D\u0627\u0644 \u0628\u0631\u0631\u0633\u06CC \u0647\u0633\u062A\u06CC\u0645</button> <button id="makeFixed" class="gray">\u0627\u062A\u0635\u0627\u0644 \u0628\u0631\u0642\u0631\u0627\u0631 \u0634\u062F</button>
+    <label>\u0631\u0627\u0647 \u06CC\u0627 \u0633\u0631\u0648\u0631 \u062C\u062F\u06CC\u062F \u067E\u06CC\u062F\u0627 \u0634\u062F\u061F \u0646\u0648\u0639 \u0631\u0627\u0647</label><select id="method"></select>
+    <label><input type="checkbox" id="showMethod" checked> \u0627\u0633\u0645 \u0631\u0648\u0634 \u062F\u0631 \u0627\u0637\u0644\u0627\u0639\u06CC\u0647 \u0628\u06CC\u0627\u06CC\u062F</label>
+    <label>\u062A\u0648\u0636\u06CC\u062D \u0628\u0631\u0627\u06CC \u0645\u0634\u062A\u0631\u06CC (\u0627\u062E\u062A\u06CC\u0627\u0631\u06CC\u061B \u0622\u062F\u0631\u0633 \u0633\u0631\u0648\u0631 \u0646\u0646\u0648\u06CC\u0633\u06CC\u062F)</label><input id="methodNote">
+    <button id="makeNew">\u0633\u0627\u062E\u062A \u0627\u0637\u0644\u0627\u0639\u06CC\u0647 \u0631\u0627\u0647 \u062C\u062F\u06CC\u062F</button>
+    <label>\u0645\u062A\u0646 \u0627\u0637\u0644\u0627\u0639\u06CC\u0647 (\u0642\u0627\u0628\u0644 \u0648\u06CC\u0631\u0627\u06CC\u0634)</label><textarea id="announceText" rows="8" dir="auto"></textarea>
+    <button id="announceSend">\u0627\u0631\u0633\u0627\u0644 \u0628\u0647 \u06A9\u0627\u0646\u0627\u0644</button> <button id="announcePeople" class="gray">\u0627\u0631\u0633\u0627\u0644 \u0628\u0647 \u0645\u0634\u062A\u0631\u06CC\u0627\u0646 (\u0627\u0632 \u0628\u062E\u0634 \u062A\u0628\u0644\u06CC\u063A\u0627\u062A)</button>
+    <div id="announceNote"></div>
+  </section>
+</div>
 <div id="upd" hidden><section>
   <div>\u0646\u0633\u062E\u0647 \u0641\u0639\u0644\u06CC: <b id="ver"></b></div>
   <label>\u0645\u062E\u0632\u0646 GitHub (username/repository)</label><input id="repo" class="ltr">
@@ -37672,8 +37795,8 @@ function render(s) {
   $('askLabel').textContent = s.step === 'password' ? '\u0631\u0645\u0632 \u062A\u0623\u06CC\u06CC\u062F \u062F\u0648 \u0645\u0631\u062D\u0644\u0647\u200C\u0627\u06CC \u062A\u0644\u06AF\u0631\u0627\u0645' : '\u06A9\u062F\u06CC \u06A9\u0647 \u062F\u0631 \u062A\u0644\u06AF\u0631\u0627\u0645 \u0628\u0631\u0627\u06CC\u062A\u0627\u0646 \u0622\u0645\u062F';
   $('value').type = s.step === 'password' ? 'password' : 'text';
   $('tabs').hidden = s.step !== 'ready';
-  for (const t of ['main', 'pay', 'rep', 'studio', 'upd']) $(t).hidden = s.step !== 'ready' || tab !== t;
-  renderExtra(s); renderPay(s); renderReport(s); $('logout').hidden = s.step !== 'ready';
+  for (const t of ['main', 'pay', 'rep', 'studio', 'net', 'upd']) $(t).hidden = s.step !== 'ready' || tab !== t;
+  renderExtra(s); renderPay(s); renderReport(s); renderNet(s); $('logout').hidden = s.step !== 'ready';
   if (s.step === 'ready' && !filled) { $('usernames').value = s.form.usernames; $('message').value = s.form.message; $('days').value = s.form.days ?? 20; filled = true; }
   for (const b of document.querySelectorAll('button')) b.disabled = s.busy && b.id !== 'exit';
   const sig = JSON.stringify(s.results);
@@ -37879,6 +38002,7 @@ $('followSend').onclick = () => {
 };
 $('channelName').onchange = $('memberCheck').onchange = () => call('channel', { channel: $('channelName').value, memberCheck: $('memberCheck').checked });
 /*STUDIO*/
+/*NET*/
 call('state');
 </script></body></html>
 `;
@@ -37906,6 +38030,13 @@ var require_extract = __commonJS({
   }
 });
 
+// netui.txt
+var require_netui = __commonJS({
+  "netui.txt"(exports2, module2) {
+    module2.exports = "const LEVEL = { normal: '\u{1F7E2} \u0639\u0627\u062F\u06CC', partial: '\u{1F7E0} \u0627\u062E\u062A\u0644\u0627\u0644', severe: '\u{1F534} \u0627\u062E\u062A\u0644\u0627\u0644 \u0634\u062F\u06CC\u062F', unknown: '\u26AA \u0646\u0627\u0645\u0634\u062E\u0635' };\nconst PROV = { none: '\u{1F7E2}', minor: '\u{1F7E1}', major: '\u{1F7E0}', critical: '\u{1F534}', unknown: '\u26AA' };\nconst LINKS = [['Cloudflare Radar (\u0627\u06CC\u0631\u0627\u0646)', 'https://radar.cloudflare.com/ir'], ['IODA', 'https://ioda.inetintel.cc.gatech.edu/country/IR'],\n  ['NetBlocks', 'https://netblocks.org'], ['Internet Society Pulse', 'https://pulse.internetsociety.org'], ['\u0641\u06CC\u0644\u062A\u0631\u0628\u0627\u0646', 'https://filter.watch']];\nfor (const [name, url] of LINKS) { const a = document.createElement('a'); a.href = url; a.target = '_blank'; a.rel = 'noreferrer'; a.textContent = name; a.style.marginLeft = '12px'; $('netLinks').append(a); }\nlet netSig = '';\nconst stamp = (t) => new Date(t).toLocaleString('fa-IR', { dateStyle: 'short', timeStyle: 'short' });\nfunction netReport(n) {\n  const rows = n.countries.map((c) => c.name + ': ' + LEVEL[c.level] + (c.signals.length ? ' \u2014 ' + c.signals.map((s) => s.label + ' ' + s.percent.toLocaleString('fa-IR') + '\u066A').join('\u060C ') : ''));\n  const prov = n.providers.map((p) => PROV[p.indicator] + ' ' + p.name + ': ' + p.text + (p.incidents.length ? ' (' + p.incidents.join(' | ') + ')' : ''));\n  return '\u06AF\u0632\u0627\u0631\u0634 \u062F\u0627\u062E\u0644\u06CC \u062A\u06CC\u0645 \u2014 ' + stamp(n.at) + '\\n\u062F\u0631\u0635\u062F\u0647\u0627 \u0646\u0633\u0628\u062A \u0628\u0647 \u0647\u0645\u06CC\u0646 \u0633\u0627\u0639\u062A \u062F\u0631 \u0631\u0648\u0632\u0647\u0627\u06CC \u0642\u0628\u0644 \u0627\u0633\u062A.\\n\\n' + rows.join('\\n') + '\\n\\n\u0633\u0631\u0648\u0631\u0647\u0627:\\n' + prov.join('\\n') + '\\n\\n\u0645\u0646\u0628\u0639: IODA \u0648 \u0635\u0641\u062D\u0647\u200C\u0647\u0627\u06CC \u0648\u0636\u0639\u06CC\u062A \u0634\u0631\u06A9\u062A\u200C\u0647\u0627';\n}\nfunction renderNet(s) {\n  $('announceNote').textContent = s.announceNote;\n  $('netProgress').textContent = s.netProgress; if (s.netProgress) $('netCheck').disabled = true;\n  const sig = JSON.stringify(s.net);\n  if (!s.net || sig === netSig) return;\n  netSig = sig;\n  const ir = s.net.countries.find((c) => c.code === 'IR');\n  $('netTime').textContent = '\u0622\u062E\u0631\u06CC\u0646 \u0628\u0631\u0631\u0633\u06CC: ' + stamp(s.net.at);\n  $('netVerdict').textContent = '\u0627\u06CC\u0631\u0627\u0646: ' + LEVEL[ir.level];\n  $('netRows').textContent = '';\n  for (const c of s.net.countries) {\n    const tr = document.createElement('tr'); cell(tr, c.name); cell(tr, LEVEL[c.level]);\n    cell(tr, c.signals.length ? c.signals.map((x) => x.label + ': ' + x.percent.toLocaleString('fa-IR') + '\u066A (\u062A\u0627 ' + stamp(x.at) + ')').join(' | ') : (c.error ? '\u062E\u0648\u0627\u0646\u062F\u0647 \u0646\u0634\u062F: ' + c.error : '\u062F\u0627\u062F\u0647\u200C\u0627\u06CC \u0646\u0628\u0648\u062F'));\n    $('netRows').append(tr);\n  }\n  $('provRows').textContent = '';\n  for (const p of s.net.providers) {\n    const d = document.createElement('div'), a = document.createElement('a');\n    a.href = p.url; a.target = '_blank'; a.rel = 'noreferrer'; a.textContent = p.name;\n    d.append(PROV[p.indicator] + ' ', a, ' \u2014 ' + p.text + (p.incidents.length ? ' \u2014 ' + p.incidents.join(' | ') : '')); $('provRows').append(d);\n  }\n  $('teamText').value = netReport(s.net); $('teamBox').hidden = false;\n}\nconst METHODS = ['\u062A\u0627\u0646\u0644', '\u0648\u0631\u0633\u0644 (Vercel)', '\u0627\u0633\u062A\u0627\u0631\u0644\u06CC\u0646\u06A9', '\u0633\u0631\u0648\u0631 \u062C\u062F\u06CC\u062F', '\u0631\u0648\u0634 \u062C\u062F\u06CC\u062F'];\nfor (const m of METHODS) $('method').add(new Option(m, m));\nfunction compose(kind) {\n  const brand = $('brand').value || 'NAY VPN', contact = $('contact').value || '@MrNay1';\n  if (kind === 'checking') return '\u{1F4E2} \u0627\u0637\u0644\u0627\u0639\u06CC\u0647 ' + brand + '\\n\\n\u062F\u0648\u0633\u062A\u0627\u0646 \u0639\u0632\u06CC\u0632\u060C \u06AF\u0632\u0627\u0631\u0634\u200C\u0647\u0627\u06CC\u06CC \u0627\u0632 \u0627\u062E\u062A\u0644\u0627\u0644 \u062F\u0631 \u0627\u062A\u0635\u0627\u0644 \u062F\u0627\u0631\u06CC\u0645.\\n\u062A\u06CC\u0645 \u0645\u0627 \u062F\u0631 \u062D\u0627\u0644 \u0628\u0631\u0631\u0633\u06CC\u0647 \u0648 \u062A\u0644\u0627\u0634 \u0645\u06CC\u200C\u06A9\u0646\u06CC\u0645 \u062F\u0631 \u0633\u0631\u06CC\u0639\u200C\u062A\u0631\u06CC\u0646 \u0632\u0645\u0627\u0646 \u0645\u0645\u06A9\u0646 \u062F\u0648\u0628\u0627\u0631\u0647 \u0648\u0635\u0644 \u0628\u0634\u06CC\u062F.\\n\u0647\u0645\u06CC\u0646\u200C\u062C\u0627 \u062E\u0628\u0631\u062A\u0648\u0646 \u0645\u06CC\u200C\u06A9\u0646\u06CC\u0645\u060C \u0645\u0645\u0646\u0648\u0646 \u0627\u0632 \u0635\u0628\u0648\u0631\u06CC\u062A\u0648\u0646 \u{1F64F}';\n  if (kind === 'fixed') return '\u2705 \u0627\u0637\u0644\u0627\u0639\u06CC\u0647 ' + brand + '\\n\\n\u0627\u062A\u0635\u0627\u0644 \u062F\u0648\u0628\u0627\u0631\u0647 \u0628\u0631\u0642\u0631\u0627\u0631 \u0634\u062F\u0647.\\n\u0627\u06AF\u0647 \u0647\u0646\u0648\u0632 \u0645\u0634\u06A9\u0644 \u062F\u0627\u0631\u06CC\u062F\u060C \u0628\u0647 ' + contact + ' \u067E\u06CC\u0627\u0645 \u0628\u062F\u06CC\u062F. \u0645\u0645\u0646\u0648\u0646 \u06A9\u0647 \u0647\u0645\u0631\u0627\u0647\u0645\u0648\u0646 \u0645\u0648\u0646\u062F\u06CC\u062F \u{1F331}';\n  const name = $('showMethod').checked ? ' (' + $('method').value + ')' : '';\n  const note = $('methodNote').value.trim();\n  return '\u2705 \u062E\u0628\u0631 \u062E\u0648\u0628 \u0627\u0632 ' + brand + '\\n\\n\u0631\u0627\u0647 \u0627\u062A\u0635\u0627\u0644 \u062C\u062F\u06CC\u062F \u0622\u0645\u0627\u062F\u0647 \u0634\u062F' + name + ' \u{1F389}\\n' + (note ? note + '\\n' : '') + '\\n\u0628\u0631\u0627\u06CC \u062F\u0631\u06CC\u0627\u0641\u062A\u0634 \u0628\u0647 ' + contact + ' \u067E\u06CC\u0627\u0645 \u0628\u062F\u06CC\u062F.';\n}\n$('method').onchange = () => { $('showMethod').checked = $('method').value !== '\u0627\u0633\u062A\u0627\u0631\u0644\u06CC\u0646\u06A9'; };\n$('makeChecking').onclick = () => { $('announceText').value = compose('checking'); };\n$('makeFixed').onclick = () => { $('announceText').value = compose('fixed'); };\n$('makeNew').onclick = () => { $('announceText').value = compose('new'); };\n$('netCheck').onclick = () => call('netCheck', {});\n$('copyTeam').onclick = () => navigator.clipboard.writeText($('teamText').value);\n$('announceSend').onclick = () => {\n  const text = $('announceText').value.trim();\n  if (!text) return alert('\u0627\u0648\u0644 \u0645\u062A\u0646 \u0627\u0637\u0644\u0627\u0639\u06CC\u0647 \u0631\u0627 \u0628\u0633\u0627\u0632\u06CC\u062F.');\n  const secret = /(vless|vmess|trojan|ss|hysteria2?|tuic):\\/\\/|\\b\\d{1,3}(\\.\\d{1,3}){3}\\b/i.test(text);\n  const warn = secret ? '\u26A0\uFE0F \u062F\u0631 \u0645\u062A\u0646\u060C \u0622\u062F\u0631\u0633 \u0633\u0631\u0648\u0631 \u06CC\u0627 \u06A9\u0627\u0646\u0641\u06CC\u06AF \u062F\u06CC\u062F\u0647 \u0645\u06CC\u200C\u0634\u0648\u062F. \u062F\u0631 \u06A9\u0627\u0646\u0627\u0644 \u0639\u0645\u0648\u0645\u06CC \u0645\u0645\u06A9\u0646 \u0627\u0633\u062A \u0633\u0631\u06CC\u0639 \u0645\u0633\u062F\u0648\u062F \u0634\u0648\u062F.\\n\\n' : '';\n  if (confirm(warn + '\u0627\u06CC\u0646 \u0627\u0637\u0644\u0627\u0639\u06CC\u0647 \u062F\u0631 \u06A9\u0627\u0646\u0627\u0644 \u0645\u0646\u062A\u0634\u0631 \u0634\u0648\u062F\u061F\\n\\n' + text)) call('announce', { text });\n};\n$('announcePeople').onclick = () => {\n  if (!$('announceText').value.trim()) return alert('\u0627\u0648\u0644 \u0645\u062A\u0646 \u0627\u0637\u0644\u0627\u0639\u06CC\u0647 \u0631\u0627 \u0628\u0633\u0627\u0632\u06CC\u062F.');\n  $('promoText').value = $('announceText').value; $('withPoster').checked = false;\n  document.querySelector('[data-tab=studio]').click(); $('promoText').scrollIntoView();\n};\ndocument.querySelector('[data-tab=net]').addEventListener('click', () => { if (!last.net || Date.now() - last.net.at > 15 * 60000) call('netCheck', {}); });\n";
+  }
+});
+
 // main.js
 var path = require("path");
 var os = require("os");
@@ -37920,8 +38051,9 @@ var page = require_ui();
 var studio = require_studio();
 var fonts = require_fonts();
 var extract = require_extract();
-var html = page.replace("/*STUDIO*/", () => studio).replace("/*FONTS*/", () => fonts).replace("/*EXTRACT*/", () => extract);
-var VERSION = 11;
+var netui = require_netui();
+var html = page.replace("/*STUDIO*/", () => studio).replace("/*FONTS*/", () => fonts).replace("/*EXTRACT*/", () => extract).replace("/*NET*/", () => netui);
+var VERSION = 12;
 function makeClient(cfg, session) {
   const options = { connectionRetries: 3, floodSleepThreshold: 60, baseLogger: new Logger(LogLevel.NONE) };
   if (cfg.proxyHost && cfg.proxyPort) options.proxy = { ip: cfg.proxyHost, port: cfg.proxyPort, socksType: 5 };
